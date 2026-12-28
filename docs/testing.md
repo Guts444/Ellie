@@ -2,7 +2,7 @@
 
 The [memory evaluation suite](../benchmarks/evaluation/README.md) includes a separate scoring test and offline replay of recorded model proposals. The integration checks below exercise the plugin directly.
 
-Use Python 3.11 or 3.14 from a Hermes 1.1.0+ environment (verified on Hermes 1.1.0 and 1.1.1). Run from the repository root with both plugin variants built (`python tools/build.py` and `python tools/build.py --keyword-only`). Point `PYTHONPATH` at a Hermes checkout if it is not already importable.
+Use Python 3.11 or 3.14 from a Hermes 1.1.0+ environment (verified on Hermes 1.1.0, 1.1.1 and 1.1.2). Run from the repository root with both plugin variants built (`python tools/build.py` and `python tools/build.py --keyword-only`). Point `PYTHONPATH` at a Hermes checkout if it is not already importable.
 
 ```bash
 python -W error::ResourceWarning -B tests/integration.py dist/ellie

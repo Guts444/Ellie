@@ -705,6 +705,77 @@ class WizardTests(unittest.TestCase):
         self.assertIsInstance(st_keyless, str)
         self.assertIn("keyless", st_keyless.lower())
 
+    def test_rule11_no_dotenv_or_auth_json_reads_and_sdk_secrets_for_opencode_go(self):
+        # Plant .env and auth.json files and verify neither wizard nor curator reads them.
+        (self.home / ".env").write_text(
+            'ELLIE_OPENCODE_GO_API_KEY="dotenv-must-not-be-read"\n'
+            'OPENCODE_GO_API_KEY="dotenv-must-not-be-read"\n',
+            encoding="utf-8",
+        )
+        (self.home / "auth.json").write_text(
+            json.dumps(
+                {
+                    "credential_pool": {
+                        "custom": [{"access_token": "auth-json-must-not-be-read"}]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Even with auth.json present, custom_credential_status inspects only config.yaml.
+        self.profile.write_text(
+            json.dumps(
+                {
+                    "memory": {"provider": "ellie"},
+                    "model": {
+                        "provider": "custom",
+                        "default": "local-llama",
+                        "base_url": "http://127.0.0.1:11434/v1",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            wizard._custom_credential_status(
+                self.home, "custom", "http://127.0.0.1:11434/v1"
+            ),
+            (False, False),
+        )
+        # With routed profile (HERMES_HOME != self.home), .env is ignored when secrets is None.
+        cfg_go = {"enabled": True, "provider": "opencode-go", "model": "deepseek-v4.1-flash"}
+        with patch.dict(os.environ, {"HERMES_HOME": str(self.home / "other-profile")}):
+            self.assertIsNone(curator.resolve_api_key(cfg_go, hermes_home=self.home))
+
+            # Through public SDK Services.secrets, setup, status, and activate work cleanly.
+            stored = {"ELLIE_OPENCODE_GO_API_KEY": "sdk-scoped-key"}
+            self.ctx.services.secrets = SimpleNamespace(get=stored.get)
+            self.ctx.ui.ask.side_effect = ["deepseek-v4.1-flash"]
+            self.assertIn("Saved", self.run_setup("keyword", "opencode-go"))
+            self.assertNotIn("sdk-scoped-key", self.path.read_text(encoding="utf-8"))
+            st = wizard.status(self.ctx, {})
+            self.assertIsInstance(st, str)
+            self.assertIn("opencode-go / deepseek-v4.1-flash", st)
+
+            # Removing the scoped secret from Services.secrets pauses status & check_ready.
+            stored.clear()
+            st_missing = wizard.status(self.ctx, {})
+            self.assertEqual(getattr(st_missing, "status", 0), 1)
+
+            # Restoring secret lets activate() bind an SDK-backed opencode-go HostCurator.
+            stored["OPENCODE_GO_API_KEY"] = "sdk-scoped-key-2"
+            from hermes_sdk import Plugin
+
+            plug = Plugin()
+            wizard.register_wizard(plug)
+            cleanups = []
+            plug.initializer(
+                SimpleNamespace(services=self.ctx.services, on_cleanup=cleanups.append)
+            )
+            self.assertEqual(len(cleanups), 1)
+            for cb in cleanups:
+                cb()
+
     def test_localhost_port_and_model_route_isolation_and_legacy_rows(self):
         import threading
         import time

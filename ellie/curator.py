@@ -120,53 +120,29 @@ def route_id(config):
     return provider
 
 
-def _read_dotenv_secret(hermes_home, names):
-    """Read profile-local .env keys without importing Hermes internals."""
-    if not hermes_home:
-        return None
-    env_file = Path(hermes_home) / ".env"
-    if not env_file.is_file():
-        return None
-    found = {}
-    try:
-        for raw in env_file.read_text(encoding="utf-8-sig").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("export "):
-                line = line[7:].strip()
-            if "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            if k not in names:
-                continue
-            v = v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                v = v[1:-1]
-            found[k] = v.strip()
-    except OSError:
-        return None
-    for name in names:
-        val = found.get(name)
-        if val:
-            return val
-    return None
+def resolve_api_key(config, hermes_home=None, *, secrets=None):
+    """Resolve the profile-scoped OpenCode Go credential without reading `.env` files.
 
-
-def resolve_api_key(config, hermes_home=None):
-    """Read the profile-scoped OpenCode Go credential at initialize() time.
-
-    Reads `<hermes_home>/.env` first and falls back to `os.environ` ONLY when
-    both `hermes_home` and `HERMES_HOME` are set and resolve to the same path
-    (never leaking a launch profile's key into another routed profile or when
-    `HERMES_HOME` is unset).
+    Prefers Hermes's public SDK `Services.secrets` reader (`secrets.get(name)`),
+    which enforces profile isolation under multiplexing. When `secrets` is not
+    available (standalone `MemoryProvider.initialize()`), falls back to
+    `os.environ` ONLY when both `hermes_home` and `HERMES_HOME` resolve to the
+    same path so a launch profile's key never leaks into a routed profile.
     """
-    if not config or config.get("provider") != "opencode-go" or not hermes_home:
+    if not config or config.get("provider") != "opencode-go":
         return None
     names = ("ELLIE_OPENCODE_GO_API_KEY", "OPENCODE_GO_API_KEY")
-    scoped = _read_dotenv_secret(hermes_home, names)
-    if scoped is None:
+    scoped = None
+    if secrets is not None and callable(getattr(secrets, "get", None)):
+        for name in names:
+            try:
+                val = secrets.get(name)
+            except Exception:
+                val = None
+            if isinstance(val, str) and val.strip():
+                scoped = val
+                break
+    elif hermes_home:
         launch_raw = (os.environ.get("HERMES_HOME") or "").strip()
         if launch_raw:
             try:

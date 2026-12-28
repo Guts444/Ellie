@@ -4,6 +4,6 @@ description: "Ellie personal memory with local multilingual recall and source-li
 kind: standalone
 requires_hermes: ">=1.1.0"
 provides_hooks: [on_session_end]
-python_dependencies: ["numpy>=1.26", "onnxruntime>=1.18", "tokenizers>=0.19"]
+python_dependencies: ["numpy>=1.26,<3", "onnxruntime>=1.18,<2", "tokenizers>=0.19,<2"]
 optional_env: [ELLIE_OPENCODE_GO_API_KEY, OPENCODE_GO_API_KEY]
 provides_tools: [ellie_note, ellie_search]

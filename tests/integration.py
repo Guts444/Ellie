@@ -14,6 +14,7 @@ import unittest
 import warnings
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 # Never initialize Hermes against the developer's active profile.
 TEMP = tempfile.TemporaryDirectory(prefix="ellie-test-", ignore_cleanup_errors=True)
@@ -762,7 +763,8 @@ class EllieTests(unittest.TestCase):
         self.assertEqual(self.admin("status")["pending"], 0)
         self.assertTrue(self.admin("history", "St Jude"))
 
-        # resolve_api_key reads profile-local .env and refuses launch os.environ for routed profiles.
+        # resolve_api_key uses Hermes SDK Services.secrets (never reads .env files directly)
+        # and refuses launch os.environ for routed profiles.
         spec = importlib.util.spec_from_file_location(
             "ellie_curator_chk", str(target / "curator.py")
         )
@@ -774,15 +776,26 @@ class EllieTests(unittest.TestCase):
         routed_home.mkdir(parents=True, exist_ok=True)
         try:
             cfg = {"provider": "opencode-go", "model": "test"}
-            # Routed profile without its own .env must NOT inherit launch profile A's key.
-            self.assertIsNone(mod.resolve_api_key(cfg, hermes_home=str(routed_home)))
-            # Routed profile with its own .env uses its own key (preferring ELLIE_OPENCODE_GO_API_KEY).
+            # Routed profile without SDK secrets must NOT inherit launch profile A's key
+            # and must NOT read a local .env file directly (Hermes catalog rule 11).
             (routed_home / ".env").write_text(
-                'OPENCODE_GO_API_KEY="profile-B-fallback"\nELLIE_OPENCODE_GO_API_KEY="profile-B-dedicated"\n',
+                'OPENCODE_GO_API_KEY="profile-B-dotenv-ignored"\n'
+                'ELLIE_OPENCODE_GO_API_KEY="profile-B-dotenv-ignored"\n',
                 encoding="utf-8",
             )
+            self.assertIsNone(mod.resolve_api_key(cfg, hermes_home=str(routed_home)))
+            # Public SDK Services.secrets supplies the routed profile's scoped key
+            # (preferring ELLIE_OPENCODE_GO_API_KEY over OPENCODE_GO_API_KEY).
+            fake_secrets = SimpleNamespace(
+                get=lambda name: {
+                    "OPENCODE_GO_API_KEY": "profile-B-fallback",
+                    "ELLIE_OPENCODE_GO_API_KEY": "profile-B-dedicated",
+                }.get(name)
+            )
             self.assertEqual(
-                mod.resolve_api_key(cfg, hermes_home=str(routed_home)),
+                mod.resolve_api_key(
+                    cfg, hermes_home=str(routed_home), secrets=fake_secrets
+                ),
                 "profile-B-dedicated",
             )
         finally:
@@ -1165,11 +1178,12 @@ class EllieTests(unittest.TestCase):
                 self.assertTrue(p2.engine.call("history", query="red pears"))
                 p2.shutdown()
 
-            # 3. Routed profile with explicit .env key uses its own key (even with HERMES_HOME unset).
+            # 3. Routed profile with .env file MUST NOT read .env directly (Rule 11);
+            #    scoped credentials come through Hermes SDK Services.secrets instead.
             routed_explicit = self.home / "routed_explicit"
             write_cfg(routed_explicit)
             (routed_explicit / ".env").write_text(
-                'ELLIE_OPENCODE_GO_API_KEY="routed-profile-b-key"\n',
+                'ELLIE_OPENCODE_GO_API_KEY="routed-profile-b-dotenv-unreadable"\n',
                 encoding="utf-8",
             )
             seen3 = Event()
@@ -1178,16 +1192,27 @@ class EllieTests(unittest.TestCase):
                 fake.request.side_effect = lambda *a, **kw: seen3.set()
                 fake.getresponse.return_value.status = 503
                 p3 = make_provider(routed_explicit)
-                self.assertEqual(p3.curator.api_key, "routed-profile-b-key")
+                self.assertIsNone(p3.curator.api_key)
+                self.assertTrue(p3.curator.stop.is_set())
                 p3.sync_turn("I prefer golden kiwis.", "Got it.")
-                self.assertTrue(seen3.wait(4))
-                req = fake.request.call_args.kwargs
-                self.assertEqual(
-                    req["headers"].get("Authorization"),
-                    "Bearer routed-profile-b-key",
-                )
-                self.assertIn(b"golden kiwis", req["body"])
+                self.assertFalse(seen3.wait(1.6))
+                self.assertEqual(conn.call_count, 0)
                 p3.shutdown()
+
+            # 3b. SDK-scoped Services.secrets resolves the routed profile's key cleanly.
+            fake_secrets = SimpleNamespace(
+                get=lambda name: (
+                    "routed-profile-b-key"
+                    if name == "ELLIE_OPENCODE_GO_API_KEY"
+                    else None
+                )
+            )
+            self.assertEqual(
+                curator_mod.resolve_api_key(
+                    cfg, hermes_home=str(routed_explicit), secrets=fake_secrets
+                ),
+                "routed-profile-b-key",
+            )
 
             # 4. Valid launch profile (HERMES_HOME == hermes_home) still uses launch key.
             launch_profile = self.home / "launch_profile"

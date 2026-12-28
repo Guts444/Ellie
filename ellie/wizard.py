@@ -18,7 +18,6 @@ from . import assets, embedder
 from .curator import (
     Curator,
     RoutePausedError,
-    _read_dotenv_secret,
     resolve_api_key,
     settings,
     validate_settings,
@@ -150,50 +149,28 @@ def _has_aux_override(home: Path) -> bool:
     )
 
 
-def _profile_env(home: Path, name: str) -> str:
-    """Read a profile-scoped environment variable without leaking another profile's env."""
-    if not name:
-        return ""
-    scoped = _read_dotenv_secret(home, (name,))
-    if scoped is not None:
-        return scoped
-    launch_raw = (os.environ.get("HERMES_HOME") or "").strip()
-    if launch_raw:
-        try:
-            same_home = (
-                Path(os.path.expanduser(str(home))).resolve()
-                == Path(os.path.expanduser(launch_raw)).resolve()
-            )
-        except OSError:
-            same_home = False
-        if same_home:
-            return (os.environ.get(name) or "").strip()
-    return ""
-
-
-def _usable_key(raw, home: Path) -> bool:
-    """Return True if *raw* represents a non-placeholder credential (never retains secret)."""
+def _usable_inline_key(raw) -> tuple[bool, bool]:
+    """Return (declared, external_ref) for an inline config key without reading credential files."""
     text = str(raw or "").strip()
     if not text or text.lower() in _PLACEHOLDER_KEYS:
-        return False
+        return False, False
     if text.startswith("${") and text.endswith("}"):
-        inner = text[2:-1].strip()
-        resolved = _profile_env(home, inner)
-        return bool(resolved and resolved.lower() not in _PLACEHOLDER_KEYS)
-    return True
+        return bool(text[2:-1].strip()), True
+    return True, False
 
 
-def _entry_credential_status(entry: dict, home: Path) -> tuple[bool, bool]:
-    """Return (has_credential, uses_key_cmd) for a config block without retaining secrets."""
+def _entry_credential_status(entry: dict) -> tuple[bool, bool]:
+    """Return (declared_in_config, external_ref) from config.yaml only (never reads .env/auth.json)."""
     if not isinstance(entry, dict):
         return False, False
     if str(entry.get("key_cmd") or "").strip():
         return True, True
-    if _usable_key(entry.get("api_key") or entry.get("api"), home):
-        return True, False
+    inline_ok, inline_ext = _usable_inline_key(entry.get("api_key") or entry.get("api"))
+    if inline_ok:
+        return True, inline_ext
     key_env = str(entry.get("key_env") or entry.get("api_key_env") or "").strip()
-    if key_env and _usable_key(_profile_env(home, key_env), home):
-        return True, False
+    if key_env:
+        return True, True
     return False, False
 
 
@@ -241,46 +218,14 @@ def _is_named_custom_target(home: Path, target: str) -> bool:
     )
 
 
-def _origin_of(url: str) -> str:
-    safe = _safe_endpoint(url)
-    if not safe:
-        return ""
-    parts = urllib.parse.urlsplit(safe)
-    return f"{parts.scheme}://{parts.netloc}"
-
-
-def _auth_pool_has_custom_key(home: Path, pool_keys: set[str], endpoint: str) -> bool:
-    """Check whether <home>/auth.json holds a usable credential pool entry for this route."""
-    auth_path = home / "auth.json"
-    if not auth_path.is_file():
-        return False
-    try:
-        data = json.loads(auth_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return False
-    pools = data.get("credential_pool") if isinstance(data, dict) else None
-    if not isinstance(pools, dict):
-        return False
-    wanted_origin = _origin_of(endpoint)
-    lowered = {k.lower() for k in pool_keys if k}
-    for pool_id, rows in pools.items():
-        if str(pool_id).strip().lower() not in lowered or not isinstance(rows, list):
-            continue
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            if not _usable_key(row.get("access_token"), home):
-                continue
-            row_url = str(row.get("base_url") or "").strip()
-            if not row_url or not wanted_origin or _origin_of(row_url) == wanted_origin:
-                return True
-    return False
-
-
 def _custom_credential_status(
     home: Path, target: str, endpoint: str
 ) -> tuple[bool, bool]:
-    """Return (has_credential, uses_key_cmd) for a custom Hermes route (booleans only)."""
+    """Return (declared_in_config, external_ref) for a custom Hermes route (booleans only).
+
+    Inspects only `<home>/config.yaml` — never reads `.env`, `auth.json`, or other
+    credential stores directly (Hermes catalog rule 11).
+    """
     profile = _read_profile_config(home) or {}
     entries = _custom_entries(profile)
     safe_ep = _safe_endpoint(endpoint)
@@ -288,40 +233,22 @@ def _custom_credential_status(
     if wanted == "custom":
         model_block = profile.get("model")
         if isinstance(model_block, dict):
-            has_cred, key_cmd = _entry_credential_status(model_block, home)
+            has_cred, ext_ref = _entry_credential_status(model_block)
             if has_cred:
-                return True, key_cmd
+                return True, ext_ref
         for key, entry in entries:
             if safe_ep and _safe_endpoint(entry.get("base_url")) == safe_ep:
-                has_cred, key_cmd = _entry_credential_status(entry, home)
+                has_cred, ext_ref = _entry_credential_status(entry)
                 if has_cred:
-                    return True, key_cmd
-        env_base = _safe_endpoint(_profile_env(home, "OPENAI_BASE_URL"))
-        if (
-            safe_ep
-            and env_base
-            and _origin_of(env_base) == _origin_of(safe_ep)
-            and _usable_key(_profile_env(home, "OPENAI_API_KEY"), home)
-        ):
-            return True, False
-        if _auth_pool_has_custom_key(home, {"custom"}, safe_ep):
-            return True, False
+                    return True, ext_ref
         return False, False
 
-    pool_keys = {wanted}
-    if wanted.startswith("custom:"):
-        pool_keys.add(wanted.split(":", 1)[1])
-    else:
-        pool_keys.add(f"custom:{wanted}")
     for key, entry in entries:
         aliases = _entry_aliases(key, entry)
         if wanted in aliases:
-            pool_keys.update(aliases)
-            has_cred, key_cmd = _entry_credential_status(entry, home)
+            has_cred, ext_ref = _entry_credential_status(entry)
             if has_cred:
-                return True, key_cmd
-    if _auth_pool_has_custom_key(home, pool_keys, safe_ep):
-        return True, False
+                return True, ext_ref
     return False, False
 
 
@@ -486,7 +413,9 @@ def _curation(ctx, home, cli):
         if model.lower() == "auto" or any(not c.isprintable() for c in model):
             raise SetupError("Select a specific model.")
         cfg = dict(enabled=True, provider=mode, model=model)
-        if not resolve_api_key(cfg, home):
+        if not resolve_api_key(
+            cfg, home, secrets=getattr(ctx.services, "secrets", None)
+        ):
             raise SetupError(
                 "No scoped OpenCode Go key. Configure it in Hermes or choose a Hermes provider."
             )
@@ -542,9 +471,9 @@ def _endpoint_summary(
     safe = _safe_endpoint(endpoint)
     if safe:
         if keyless:
-            return f"{safe} (keyless; no profile credential configured)"
+            return f"{safe} (keyless or external Hermes auth; no config.yaml credential)"
         if key_cmd:
-            return f"{safe} (command-token auth managed by Hermes)"
+            return f"{safe} (external env/command auth managed by Hermes)"
         if local_alias:
             return f"{safe} (local server alias; Hermes does not attest to auth)"
         return safe
@@ -656,12 +585,12 @@ def setup(ctx, args):
                 )
                 if route_meta.get("keyless"):
                     ctx.echo(
-                        "This custom endpoint has no profile credential configured; Hermes will send requests without authentication.",
+                        "No credential is declared in config.yaml for this custom endpoint; Hermes will send requests without authentication unless an external Hermes auth store or env key applies.",
                         style="warning",
                     )
                 elif route_meta.get("key_cmd"):
                     ctx.echo(
-                        "This custom endpoint uses key_cmd; Hermes runs that command at send time and Ellie cannot verify token output ahead of time.",
+                        "This custom endpoint references external env/command credentials; Hermes resolves them at send time and Ellie cannot inspect credential stores directly.",
                         style="warning",
                     )
                 elif route_meta.get("local_alias"):
@@ -835,7 +764,9 @@ def status(ctx, args):
         else:
             recall_line = "Recall · keyword"
         result = f"{recall_line}\nCuration · {_description(cfg)}"
-        if cfg and cfg["provider"] == "opencode-go" and not resolve_api_key(cfg, home):
+        if cfg and cfg["provider"] == "opencode-go" and not resolve_api_key(
+            cfg, home, secrets=getattr(ctx.services, "secrets", None)
+        ):
             return CliResult(
                 f"No OpenCode Go credential in this profile. Run {cli} ellie setup.",
                 1,
@@ -883,13 +814,14 @@ def status(ctx, args):
 
 
 class HostCurator:
-    """The SDK activation owns the model service. The memory provider owns capture."""
+    """The SDK activation owns host-managed services (LLM and scoped secrets)."""
 
-    def __init__(self, services, config, task):
+    def __init__(self, services, config, task, *, api_key=None):
         self.services = services
         self.home = Path(services.profile_home).resolve()
         self.config = config
         self.task = task
+        self.api_key = api_key
         self.guard = Lock()
         self.worker = None
         self.closed = False
@@ -905,7 +837,15 @@ class HostCurator:
             raise RoutePausedError("Curation settings unavailable") from exc
         if current != self.config:
             raise RoutePausedError("Curation settings changed")
-        _confirmed_route(self.services, self.config, home=self.home)
+        if self.config["provider"] == "opencode-go":
+            key = resolve_api_key(
+                self.config, self.home, secrets=getattr(self.services, "secrets", None)
+            )
+            if not key:
+                raise RoutePausedError("OpenCode Go credential unavailable")
+            self.api_key = key
+        else:
+            _confirmed_route(self.services, self.config, home=self.home)
         if self.closed:
             raise RoutePausedError("Profile no longer active")
 
@@ -931,9 +871,22 @@ class HostCurator:
                     or settings(engine.directory) != self.config
                 ):
                     return
-                self.worker = Curator(
-                    engine, self.config, llm=self.complete, ready=self.check_ready
-                )
+                if self.config["provider"] == "opencode-go":
+                    key = resolve_api_key(
+                        self.config,
+                        self.home,
+                        secrets=getattr(self.services, "secrets", None),
+                    )
+                    if not key:
+                        return
+                    self.api_key = key
+                    self.worker = Curator(
+                        engine, self.config, api_key=key, ready=self.check_ready
+                    )
+                else:
+                    self.worker = Curator(
+                        engine, self.config, llm=self.complete, ready=self.check_ready
+                    )
             else:
                 self.worker.schedule()
 
@@ -977,7 +930,30 @@ def register_wizard(plugin):
         cli = _cli(ctx.services)
         try:
             cfg = settings(home / "plugin-data" / "ellie")
-            if not cfg or cfg["provider"] != "hermes" or not _selected_memory(home):
+            if not cfg or not _selected_memory(home):
+                return
+            if cfg["provider"] == "opencode-go":
+                # When EllieMemory's same-home env fallback has no key (e.g. routed profile
+                # or Hermes secret-source vault), serve direct OpenCode Go curation via the
+                # public SDK `Services.secrets` reader without touching `.env` files.
+                if resolve_api_key(cfg, home) is not None:
+                    return
+                api_key = resolve_api_key(
+                    cfg, home, secrets=getattr(ctx.services, "secrets", None)
+                )
+                if not api_key:
+                    return
+                consumer = HostCurator(ctx.services, cfg, None, api_key=api_key)
+                active[home] = consumer
+
+                def close_direct():
+                    if active.get(home) is consumer:
+                        active.pop(home, None)
+                    consumer.close()
+
+                ctx.on_cleanup(close_direct)
+                return
+            if cfg["provider"] != "hermes":
                 return
             if _has_aux_override(home):
                 LOG.warning(
