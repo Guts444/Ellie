@@ -1140,7 +1140,8 @@ class EllieTests(unittest.TestCase):
         os.environ["ELLIE_OPENCODE_GO_API_KEY"] = "fictional-launch-only"
         os.environ.pop("OPENCODE_GO_API_KEY", None)
         try:
-            # 1. Routed profile with no scoped key: local capture works, zero remote requests.
+            # 1. Routed profile with no scoped key: EllieMemory stays producer/marker-only
+            #    (no thread, stop unset, queues for SDK consumer) and makes zero remote requests.
             routed_missing = self.home / "routed_missing"
             write_cfg(routed_missing)
             seen = Event()
@@ -1150,18 +1151,20 @@ class EllieTests(unittest.TestCase):
                 fake.getresponse.return_value.status = 503
                 p1 = make_provider(routed_missing)
                 self.assertIsNone(p1.curator.api_key)
-                self.assertTrue(p1.curator.stop.is_set())
+                self.assertIsNone(p1.curator.thread)
+                self.assertFalse(p1.curator.stop.is_set())
                 p1.sync_turn("I prefer green apples.", "Thanks.")
                 self.assertFalse(seen.wait(1.6))
                 self.assertEqual(conn.call_count, 0)
                 self.assertTrue(p1.engine.call("history", query="green apples"))
+                self.assertEqual(p1.engine.call("status")["pending"], 1)
                 # Direct complete() without api_key must also refuse without reading os.environ.
                 with self.assertRaises(RuntimeError):
                     curator_mod.complete(cfg, dict(messages=[], current=[]))
                 self.assertEqual(conn.call_count, 0)
                 p1.shutdown()
 
-            # 2. Missing HERMES_HOME must also fail closed for os.environ fallback.
+            # 2. Missing HERMES_HOME also makes zero remote requests from EllieMemory.
             routed_no_env_home = self.home / "routed_no_env_home"
             write_cfg(routed_no_env_home)
             os.environ.pop("HERMES_HOME", None)
@@ -1172,6 +1175,7 @@ class EllieTests(unittest.TestCase):
                 fake.getresponse.return_value.status = 503
                 p2 = make_provider(routed_no_env_home)
                 self.assertIsNone(p2.curator.api_key)
+                self.assertIsNone(p2.curator.thread)
                 p2.sync_turn("I prefer red pears.", "Noted.")
                 self.assertFalse(seen2.wait(1.6))
                 self.assertEqual(conn.call_count, 0)
@@ -1179,7 +1183,7 @@ class EllieTests(unittest.TestCase):
                 p2.shutdown()
 
             # 3. Routed profile with .env file MUST NOT read .env directly (Rule 11);
-            #    scoped credentials come through Hermes SDK Services.secrets instead.
+            #    scoped credentials come exclusively through Hermes SDK Services.secrets.
             routed_explicit = self.home / "routed_explicit"
             write_cfg(routed_explicit)
             (routed_explicit / ".env").write_text(
@@ -1193,7 +1197,8 @@ class EllieTests(unittest.TestCase):
                 fake.getresponse.return_value.status = 503
                 p3 = make_provider(routed_explicit)
                 self.assertIsNone(p3.curator.api_key)
-                self.assertTrue(p3.curator.stop.is_set())
+                self.assertIsNone(p3.curator.thread)
+                self.assertFalse(p3.curator.stop.is_set())
                 p3.sync_turn("I prefer golden kiwis.", "Got it.")
                 self.assertFalse(seen3.wait(1.6))
                 self.assertEqual(conn.call_count, 0)
@@ -1214,9 +1219,15 @@ class EllieTests(unittest.TestCase):
                 "routed-profile-b-key",
             )
 
-            # 4. Valid launch profile (HERMES_HOME == hermes_home) still uses launch key.
+            # 4. Even on launch profile (HERMES_HOME == hermes_home), EllieMemory does NOT
+            #    read os.environ or spawn a duplicate consumer; HostCurator consumes exclusively
+            #    via Services.secrets with live rotation support.
+            wizard_mod = sys.modules[provider_cls.__module__ + ".wizard"]
             launch_profile = self.home / "launch_profile"
             write_cfg(launch_profile)
+            (launch_profile / "config.yaml").write_text(
+                "memory:\n  provider: ellie\n", encoding="utf-8"
+            )
             os.environ["HERMES_HOME"] = str(launch_profile)
             seen4 = Event()
             with patch.object(curator_mod.http.client, "HTTPSConnection") as conn:
@@ -1224,15 +1235,29 @@ class EllieTests(unittest.TestCase):
                 fake.request.side_effect = lambda *a, **kw: seen4.set()
                 fake.getresponse.return_value.status = 503
                 p4 = make_provider(launch_profile)
-                self.assertEqual(p4.curator.api_key, "fictional-launch-only")
+                self.assertIsNone(p4.curator.api_key)
+                self.assertIsNone(p4.curator.thread)
+                self.assertFalse(p4.curator.stop.is_set())
                 p4.sync_turn("I prefer sweet figs.", "Nice.")
+                self.assertFalse(seen4.wait(1.4))
+                self.assertEqual(conn.call_count, 0)
+                sdk_keys = {"ELLIE_OPENCODE_GO_API_KEY": "sdk-launch-key-v1"}
+                srv = SimpleNamespace(
+                    profile_home=launch_profile,
+                    secrets=SimpleNamespace(get=sdk_keys.get),
+                )
+                host = wizard_mod.HostCurator(srv, cfg, None)
+                self.addCleanup(host.close)
+                host.notify()
+                sdk_keys["ELLIE_OPENCODE_GO_API_KEY"] = "sdk-launch-key-v2"
                 self.assertTrue(seen4.wait(4))
                 req = fake.request.call_args.kwargs
                 self.assertEqual(
                     req["headers"].get("Authorization"),
-                    "Bearer fictional-launch-only",
+                    "Bearer sdk-launch-key-v2",
                 )
                 self.assertIn(b"sweet figs", req["body"])
+                host.close()
                 p4.shutdown()
         finally:
             if old_home is None:

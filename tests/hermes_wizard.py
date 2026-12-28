@@ -468,11 +468,305 @@ def exercise_lifecycle(home, server, isolation):
     )
 
 
+def exercise_opencode_go(root, isolation):
+    """Verify real Hermes Services.secrets direct OpenCode Go flow in in_process and host isolation.
+
+    Runs Ellie in a routed profile (`home != launch_home`) while planting a decoy key
+    in launch `os.environ` so Hermes's `Services.secrets` resolves exclusively from the
+    target profile's live `.env` scope and never leaks the launch environment.
+    """
+    import sys
+    from unittest.mock import patch
+
+    launch_home = root / "launch"
+    home = root / "profile"
+    launch_home.mkdir()
+    home.mkdir()
+    _scrub_env(launch_home)
+    os.environ["OPENCODE_GO_API_KEY"] = "launch-decoy-must-never-leak"
+    shutil.copytree(
+        Path(__file__).resolve().parents[1] / "ellie", home / "plugins" / "ellie"
+    )
+    config = dict(
+        memory={"provider": "ellie"},
+        plugins={"enabled": ["ellie"], "isolation": isolation},
+    )
+    (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+    env_file = home / ".env"
+    env_file.write_text('OPENCODE_GO_API_KEY="fake-opencode-v1"\n', encoding="utf-8")
+
+    from hermes_cli.plugins import discover_plugins, get_plugin_manager, invoke_hook
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from plugins.memory import load_memory_provider
+
+    tok = set_hermes_home_override(home)
+    try:
+        def fresh_parser():
+            p_cli = argparse.ArgumentParser()
+            get_plugin_manager()._cli_commands["ellie"]["setup_fn"](p_cli)
+            return p_cli
+
+        discover_plugins(force=True)
+        parser = fresh_parser()
+
+        def choose_go(title, options, selected, *args):
+            if title == "Recall":
+                return 1  # Keyword only
+            return next(i for i, s in enumerate(options) if "opencode go" in s.lower())
+
+        response, code = parser.parse_args(["setup"])._plugin_action(
+            {},
+            cli_interactive=True,
+            cli_echo=lambda *_: None,
+            cli_wait=lambda *_: False,
+            cli_ask=lambda *_: "deepseek-v4.1-flash",
+            cli_confirm=lambda *_: True,
+            cli_model=lambda *_: None,
+            cli_choose=choose_go,
+            cli_checklist=lambda *_: [],
+        )
+        assert code == 0, (code, response)
+        cfg_path = home / "plugin-data/ellie/curation.json"
+        raw = cfg_path.read_text(encoding="utf-8")
+        assert "fake-opencode-v1" not in raw and "launch-decoy" not in raw
+        saved = json.loads(raw)
+        assert saved["provider"] == "opencode-go" and saved["enabled"] is True
+
+        st = _invoke_cli(parser, "status", choose_go)
+        assert "opencode-go / deepseek-v4.1-flash" in st, st
+
+        if isolation == "host":
+            # Keep idle_seconds large while key is present so no real HTTPS call leaves the host child.
+            saved["idle_seconds"] = 60
+            cfg_path.write_text(json.dumps(saved), encoding="utf-8")
+            discover_plugins(force=True)
+            provider = load_memory_provider("ellie")
+            assert provider is not None
+            try:
+                provider.initialize("host-go", platform="cli", hermes_home=str(home))
+                provider.on_turn_start(1, SAMPLE)
+                with closing(sqlite3.connect(cfg_path.parent / "ellie.sqlite3")) as db:
+                    assert db.execute(
+                        "SELECT count(*) FROM active_turns"
+                    ).fetchone() == (1,)
+                provider.sync_turn(SAMPLE, "OK", session_id="host-go")
+                with closing(sqlite3.connect(cfg_path.parent / "ellie.sqlite3")) as db:
+                    assert db.execute(
+                        "SELECT count(*) FROM active_turns"
+                    ).fetchone() == (0,)
+                    assert db.execute("SELECT route, attempts FROM queue").fetchall() == [
+                        ("opencode-go", 0)
+                    ]
+                st_q = _invoke_cli(fresh_parser(), "status", choose_go)
+                assert "1 pending, 0 paused" in st_q, st_q
+
+                # Remove key in profile .env and lower idle_seconds -> host subprocess pauses safely
+                # via live Services.secrets with 0 attempts and 0 outbound calls (ignoring launch decoy!).
+                env_file.write_text("", encoding="utf-8")
+                saved["idle_seconds"] = 1
+                cfg_path.write_text(json.dumps(saved), encoding="utf-8")
+                discover_plugins(force=True)
+                _invoke_cli(fresh_parser(), "status", choose_go, expect_code=1)
+                invoke_hook(
+                    "on_session_end", platform="cli", session_id="host-go", completed=True
+                )
+                time.sleep(1.6)
+                with closing(sqlite3.connect(cfg_path.parent / "ellie.sqlite3")) as db:
+                    assert db.execute(
+                        "SELECT attempts, retry, lease FROM queue"
+                    ).fetchall() == [(0, 0, None)]
+            finally:
+                provider.shutdown()
+                get_plugin_manager().unload()
+            print(
+                "PASS host opencode-go · SDK-only setup/status, queueing, activity markers, missing-key pause"
+            )
+            return
+
+        # in_process: full live Hermes Services.secrets queueing, consumption, rotation, removal & restoration.
+        saved["idle_seconds"] = 1
+        cfg_path.write_text(json.dumps(saved), encoding="utf-8")
+        discover_plugins(force=True)
+        provider = load_memory_provider("ellie")
+        assert provider is not None
+        curator_mod = sys.modules[type(provider).__module__ + ".curator"]
+        seen_auths = []
+
+        class FakeHTTPS:
+            def __init__(self, host, timeout=45):
+                self.host = host
+                self.sock = None
+
+            def request(self, method, path, body=None, headers=None):
+                seen_auths.append((headers or {}).get("Authorization"))
+                payload = json.loads(body.decode("utf-8"))
+                batch = json.loads(payload["messages"][1]["content"])
+                user_msg = next(m for m in batch["messages"] if m["role"] == "user")
+                self._resp = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "facts": [
+                                                {
+                                                    "key": f"topic_{user_msg['id']}",
+                                                    "kind": "preference",
+                                                    "confidence": 0.98,
+                                                    "importance": 0.9,
+                                                    "ttlDays": 0,
+                                                    "sources": [
+                                                        {
+                                                            "messageId": user_msg["id"],
+                                                            "quote": user_msg["excerpts"][0],
+                                                        }
+                                                    ],
+                                                }
+                                            ],
+                                            "episode": [],
+                                        }
+                                    )
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+            def getresponse(self):
+                data = self._resp
+
+                class Resp:
+                    status = 200
+
+                    def __init__(self):
+                        self._pos = 0
+
+                    def read(self, n=-1):
+                        if self._pos >= len(data):
+                            return b""
+                        chunk = (
+                            data[self._pos :]
+                            if n < 0
+                            else data[self._pos : self._pos + n]
+                        )
+                        self._pos += len(chunk)
+                        return chunk
+
+                return Resp()
+
+            def close(self):
+                pass
+
+        def wait_facts(expected):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with closing(sqlite3.connect(cfg_path.parent / "ellie.sqlite3")) as db:
+                    if (
+                        db.execute("SELECT count(*) FROM facts").fetchone()[0] == expected
+                        and db.execute("SELECT count(*) FROM queue").fetchone()[0] == 0
+                    ):
+                        return True
+                time.sleep(0.1)
+            return False
+
+        from agent.runtime_scope import bind_profile_scope
+
+        with patch.object(curator_mod.http.client, "HTTPSConnection", FakeHTTPS):
+            try:
+                provider.initialize("inproc-go", platform="cli", hermes_home=str(home))
+                assert provider.curator is not None
+                assert provider.curator.thread is None
+                assert not provider.curator.stop.is_set()
+
+                # 1. Simulate real turn invocation inside bound profile scope (so Turn 1's
+                #    snapshot contextvar would freeze secrets if HostCurator inherited it!).
+                provider.on_turn_start(1, SAMPLE)
+                provider.sync_turn(SAMPLE, "OK", session_id="inproc-go")
+                with bind_profile_scope(home, hydrate_secrets=False, defer_terminal=True):
+                    invoke_hook(
+                        "on_session_end",
+                        platform="cli",
+                        session_id="inproc-go",
+                        completed=True,
+                    )
+                assert wait_facts(1), seen_auths
+                assert seen_auths == ["Bearer fake-opencode-v1"], seen_auths
+
+                # 2. Rotate key in profile .env -> worker thread (with no stale turn context)
+                #    reads live Services.secrets and sends rotated v2 key!
+                env_file.write_text(
+                    'OPENCODE_GO_API_KEY="fake-opencode-v2"\n', encoding="utf-8"
+                )
+                provider.on_turn_start(2, "I prefer roasted oolong tea.")
+                provider.sync_turn(
+                    "I prefer roasted oolong tea.", "OK", session_id="inproc-go"
+                )
+                invoke_hook(
+                    "on_session_end",
+                    platform="cli",
+                    session_id="inproc-go",
+                    completed=True,
+                )
+                assert wait_facts(2), seen_auths
+                assert seen_auths == [
+                    "Bearer fake-opencode-v1",
+                    "Bearer fake-opencode-v2",
+                ], seen_auths
+
+                # 3. Remove key in profile .env -> pauses without burning retries (ignoring launch decoy!).
+                env_file.write_text("", encoding="utf-8")
+                _invoke_cli(fresh_parser(), "status", choose_go, expect_code=1)
+                provider.on_turn_start(3, "I prefer cedar bookmarks.")
+                provider.sync_turn(
+                    "I prefer cedar bookmarks.", "OK", session_id="inproc-go"
+                )
+                invoke_hook(
+                    "on_session_end",
+                    platform="cli",
+                    session_id="inproc-go",
+                    completed=True,
+                )
+                time.sleep(1.6)
+                assert len(seen_auths) == 2, seen_auths
+                with closing(sqlite3.connect(cfg_path.parent / "ellie.sqlite3")) as db:
+                    assert db.execute(
+                        "SELECT attempts, retry, lease FROM queue"
+                    ).fetchall() == [(0, 0, None)]
+
+                # 4. Restore key in profile .env -> resumes cleanly and drains queue with v3 key.
+                env_file.write_text(
+                    'ELLIE_OPENCODE_GO_API_KEY="fake-opencode-v3"\n', encoding="utf-8"
+                )
+                invoke_hook(
+                    "on_session_end",
+                    platform="cli",
+                    session_id="inproc-go",
+                    completed=True,
+                )
+                assert wait_facts(3), seen_auths
+                assert seen_auths == [
+                    "Bearer fake-opencode-v1",
+                    "Bearer fake-opencode-v2",
+                    "Bearer fake-opencode-v3",
+                ], seen_auths
+            finally:
+                provider.shutdown()
+                get_plugin_manager().unload()
+        print(
+            "PASS in_process opencode-go · SDK-only queueing, consumption, live rotation, pause and restoration"
+        )
+    finally:
+        reset_hermes_home_override(tok)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("isolation", choices=["host", "in_process"])
     p.add_argument("--alternate", action="store_true")
     p.add_argument("--lifecycle", action="store_true")
+    p.add_argument("--opencode-go", action="store_true")
     args = p.parse_args()
     with (
         tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp,
@@ -481,7 +775,9 @@ if __name__ == "__main__":
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            if args.lifecycle:
+            if args.opencode_go:
+                exercise_opencode_go(Path(temp), args.isolation)
+            elif args.lifecycle:
                 exercise_lifecycle(Path(temp), server, args.isolation)
             else:
                 exercise(Path(temp), server, args.isolation, args.alternate)

@@ -13,7 +13,7 @@ from hermes_sdk import Plugin
 from hermes_sdk.memory import RecallStatus
 from hermes_sdk.providers import MemoryProvider
 
-from .curator import Curator, resolve_api_key, settings
+from .curator import Curator, settings
 from .engine import Engine
 from .wizard import register_wizard
 
@@ -317,12 +317,13 @@ class EllieMemory(MemoryProvider):
         engine = Engine(home)
         curator = None
         try:
-            # Validate curation.json and bind profile-scoped secrets BEFORE committing engine.
+            # Validate curation.json BEFORE committing engine. SDK-managed routes
+            # (hermes, opencode-go) run capture and active-turn markers here; the
+            # SDK activation owns credential resolution and queue consumption.
             config = settings(engine.directory)
-            api_key = resolve_api_key(config, hermes_home=home) if config else None
             meta = engine.call("meta")
             if config:
-                curator = Curator(engine, config, api_key=api_key)
+                curator = Curator(engine, config)
         except Exception:
             if curator is not None:
                 curator.close()

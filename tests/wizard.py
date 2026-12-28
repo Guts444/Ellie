@@ -776,6 +776,317 @@ class WizardTests(unittest.TestCase):
             for cb in cleanups:
                 cb()
 
+    def test_opencode_go_sdk_only_queueing_activity_markers_and_single_consumer(self):
+        import threading
+        import time
+
+        from hermes_sdk import Plugin
+
+        from ellie import EllieMemory
+
+        # Credential exists ONLY in Services.secrets; also test that a competing
+        # os.environ key never creates a second consumer or leaks across profiles.
+        stored_a = {"OPENCODE_GO_API_KEY": "sdk-only-profile-a"}
+        self.ctx.services.secrets = SimpleNamespace(get=stored_a.get)
+        self.ctx.ui.ask.side_effect = ["deepseek-v4.1-flash"]
+        self.assertIn("Saved", self.run_setup("keyword", "opencode-go"))
+        cfg = curator.settings(self.directory)
+        cfg["idle_seconds"] = 1
+        self.path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        plug = Plugin()
+        wizard.register_wizard(plug)
+        cleanups = []
+        plug.initializer(
+            SimpleNamespace(services=self.ctx.services, on_cleanup=cleanups.append)
+        )
+        self.addCleanup(lambda: [cb() for cb in cleanups])
+        self.assertEqual(len(cleanups), 1)
+        turn_end_hooks = [
+            sub.callback
+            for sub in plug.subscriptions
+            if getattr(getattr(sub, "hook", None), "name", None) == "on_session_end"
+        ]
+        self.assertEqual(len(turn_end_hooks), 1)
+
+        sample = "I prefer cobalt blue teapots."
+        seen_keys = []
+        done = threading.Event()
+
+        def fake_complete(config, batch, *, api_key=None, **kwargs):
+            seen_keys.append(api_key)
+            user_msg = next(m for m in batch["messages"] if m["role"] == "user")
+            done.set()
+            return {
+                "facts": [
+                    {
+                        "key": "teapot_color",
+                        "kind": "preference",
+                        "importance": 0.9,
+                        "confidence": 0.98,
+                        "ttlDays": 0,
+                        "sources": [{"messageId": user_msg["id"], "quote": sample}],
+                    }
+                ],
+                "episode": [],
+            }
+
+        # Phase 1: os.environ has NO OpenCode Go keys at all (SDK-only Services.secrets).
+        with (
+            patch.dict(os.environ, {"HERMES_HOME": str(self.home)}, clear=False),
+            patch.object(curator, "complete", side_effect=fake_complete),
+        ):
+            os.environ.pop("OPENCODE_GO_API_KEY", None)
+            os.environ.pop("ELLIE_OPENCODE_GO_API_KEY", None)
+            p = EllieMemory()
+            self.addCleanup(p.shutdown)
+            p.initialize("sdk-only-s1", platform="cli", hermes_home=str(self.home))
+            # EllieMemory is producer/marker-only for opencode-go (no thread, stop unset).
+            self.assertIsNotNone(p.curator)
+            self.assertIsNone(p.curator.thread)
+            self.assertFalse(p.curator.stop.is_set())
+
+            # Foreground turn sets SQLite activity marker (blocking claim while active).
+            p.on_turn_start(1, sample)
+            with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM active_turns").fetchone(), (1,)
+                )
+            self.assertTrue(p.engine.call("claim", route="opencode-go").get("busy"))
+
+            # sync_turn captures, queues under opencode-go, and clears foreground activity.
+            p.sync_turn(sample, "Noted.", session_id="sdk-only-s1")
+            with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM active_turns").fetchone(), (0,)
+                )
+                self.assertEqual(
+                    db.execute("SELECT route, attempts FROM queue").fetchall(),
+                    [("opencode-go", 0)],
+                )
+
+            # Single SDK-backed HostCurator consumes the queued turn with Services.secrets.
+            turn_end_hooks[0](
+                SimpleNamespace(services=self.ctx.services),
+                SimpleNamespace(platform="cli"),
+            )
+            self.assertTrue(done.wait(5))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                    if db.execute("SELECT count(*) FROM queue").fetchone()[0] == 0:
+                        break
+                time.sleep(0.05)
+            with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                self.assertEqual(
+                    db.execute("SELECT text FROM facts WHERE state='active'").fetchall(),
+                    [(sample,)],
+                )
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM queue").fetchone(), (0,)
+                )
+            self.assertEqual(seen_keys, ["sdk-only-profile-a"])
+
+            # Shutdown clears an un-synced foreground activity marker on opencode-go too.
+            p.on_turn_start(2, "Interrupted turn.")
+            with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM active_turns").fetchone(), (1,)
+                )
+            p.shutdown()
+            with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM active_turns").fetchone(), (0,)
+                )
+
+        # Phase 2: Even with competing os.environ keys set, EllieMemory spawns no
+        # second consumer and Profile B (without Services.secrets) makes zero calls.
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "HERMES_HOME": str(self.home),
+                    "OPENCODE_GO_API_KEY": "env-decoy-must-never-be-used",
+                    "ELLIE_OPENCODE_GO_API_KEY": "env-decoy-must-never-be-used",
+                },
+            ),
+            patch.object(curator, "complete", side_effect=fake_complete),
+        ):
+            p_env = EllieMemory()
+            self.addCleanup(p_env.shutdown)
+            p_env.initialize("sdk-only-env", platform="cli", hermes_home=str(self.home))
+            self.assertIsNone(p_env.curator.thread)
+            self.assertFalse(p_env.curator.stop.is_set())
+            p_env.shutdown()
+
+            other_home = self.home / "profile-b"
+            other_dir = other_home / "plugin-data" / "ellie"
+            other_dir.mkdir(parents=True)
+            (other_home / "config.yaml").write_text(
+                "memory:\n  provider: ellie\n", encoding="utf-8"
+            )
+            (other_dir / "curation.json").write_text(json.dumps(cfg), encoding="utf-8")
+            srv_b = SimpleNamespace(
+                profile_home=other_home, secrets=SimpleNamespace(get=lambda _n: None)
+            )
+            host_b = wizard.HostCurator(srv_b, cfg, None)
+            self.addCleanup(host_b.close)
+            pb = EllieMemory()
+            self.addCleanup(pb.shutdown)
+            pb.initialize("sdk-only-b", platform="cli", hermes_home=str(other_home))
+            pb.on_turn_start(1, "Profile B secret note.")
+            pb.sync_turn("Profile B secret note.", "OK", session_id="sdk-only-b")
+            host_b.notify()
+            time.sleep(1.5)
+            self.assertEqual(seen_keys, ["sdk-only-profile-a"])
+            with closing(sqlite3.connect(other_dir / "ellie.sqlite3")) as db:
+                self.assertEqual(
+                    db.execute("SELECT attempts, retry, lease FROM queue").fetchall(),
+                    [(0, 0, None)],
+                )
+
+    def test_opencode_go_credential_rotation_removal_midflight_and_restoration(self):
+        import threading
+        import time
+
+        cfg = {
+            "enabled": True,
+            "provider": "opencode-go",
+            "model": "deepseek-v4.1-flash",
+            "semantic": False,
+            "idle_seconds": 1,
+        }
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        stored = {"OPENCODE_GO_API_KEY": "key-v1"}
+        srv = SimpleNamespace(
+            profile_home=self.home, secrets=SimpleNamespace(get=stored.get)
+        )
+        host = wizard.HostCurator(srv, cfg, None, api_key="key-v1")
+        self.addCleanup(host.close)
+
+        calls = []
+        entered = threading.Event()
+        release = threading.Event()
+        block_next = [False]
+        turn_done = threading.Event()
+
+        def fake_complete(config, batch, *, api_key=None, **kwargs):
+            calls.append((api_key, host.api_key))
+            if block_next[0]:
+                block_next[0] = False
+                entered.set()
+                release.wait(5)
+            user_msg = next(m for m in batch["messages"] if m["role"] == "user")
+            text = user_msg["excerpts"][0]
+            key_name = f"fact_{user_msg['id']}"
+            turn_done.set()
+            return {
+                "facts": [
+                    {
+                        "key": key_name,
+                        "kind": "preference",
+                        "importance": 0.9,
+                        "confidence": 0.98,
+                        "ttlDays": 0,
+                        "sources": [{"messageId": user_msg["id"], "quote": text}],
+                    }
+                ],
+                "episode": [],
+            }
+
+        def enqueue(session, text):
+            host.worker.engine.call(
+                "capture",
+                session=session,
+                user=text,
+                assistant="Noted.",
+                notes=[],
+                sources=[],
+                generation=0,
+                curate=True,
+                route="opencode-go",
+            )
+
+        def wait_facts(expected):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                    if (
+                        db.execute(
+                            "SELECT count(*) FROM facts WHERE state='active'"
+                        ).fetchone()[0]
+                        == expected
+                        and db.execute("SELECT count(*) FROM queue").fetchone()[0] == 0
+                    ):
+                        return True
+                time.sleep(0.05)
+            return False
+
+        with patch.object(curator, "complete", side_effect=fake_complete):
+            # 1. Start worker with key-v1, rotate to key-v2 BEFORE first completion.
+            host.notify()
+            enqueue("r1", "I collect ceramic bowls.")
+            stored["OPENCODE_GO_API_KEY"] = "key-v2"
+            self.assertTrue(wait_facts(1))
+            self.assertEqual(calls, [("key-v2", "key-v2")])
+
+            # 2. Dedicated ELLIE_OPENCODE_GO_API_KEY overrides OPENCODE_GO_API_KEY live.
+            stored["ELLIE_OPENCODE_GO_API_KEY"] = "dedicated-v3"
+            enqueue("r2", "I collect cedar flutes.")
+            host.notify()
+            self.assertTrue(wait_facts(2))
+            self.assertEqual(calls[-1], ("dedicated-v3", "dedicated-v3"))
+
+            # 3. Remove all keys -> pauses without network calls or retry burn.
+            stored.clear()
+            enqueue("r3", "I collect brass compasses.")
+            host.notify()
+            time.sleep(1.5)
+            self.assertEqual(len(calls), 2)
+            self.assertIsNone(host.api_key)
+            with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                self.assertEqual(
+                    db.execute("SELECT attempts, retry, lease FROM queue").fetchall(),
+                    [(0, 0, None)],
+                )
+
+            # 4. Restore key -> resumes cleanly and commits queued turn with new key.
+            stored["OPENCODE_GO_API_KEY"] = "restored-v4"
+            host.notify()
+            self.assertTrue(wait_facts(3))
+            self.assertEqual(calls[-1], ("restored-v4", "restored-v4"))
+
+            # 5. Mid-flight key removal -> late response discarded, 0 retry burn.
+            block_next[0] = True
+            entered.clear()
+            release.clear()
+            enqueue("r4", "I collect linen notebooks.")
+            host.notify()
+            self.assertTrue(entered.wait(5))
+            stored.clear()
+            release.set()
+            time.sleep(0.4)
+            self.assertIsNone(host.api_key)
+            with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                self.assertEqual(
+                    db.execute(
+                        "SELECT count(*) FROM facts WHERE state='active'"
+                    ).fetchone(),
+                    (3,),
+                )
+                self.assertEqual(
+                    db.execute("SELECT attempts, retry, lease FROM queue").fetchall(),
+                    [(0, 0, None)],
+                )
+
+            # 6. Restore again -> resumes cleanly with latest credential and drains queue.
+            stored["OPENCODE_GO_API_KEY"] = "restored-v5"
+            host.notify()
+            self.assertTrue(wait_facts(4))
+            self.assertEqual(calls[-1], ("restored-v5", "restored-v5"))
+
     def test_localhost_port_and_model_route_isolation_and_legacy_rows(self):
         import threading
         import time

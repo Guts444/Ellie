@@ -4,13 +4,11 @@ import hashlib
 import http.client
 import json
 import logging
-import os
 import re
 import socket
 import time
 import uuid
-from pathlib import Path
-from threading import Event, Lock, Timer
+from threading import Event, Lock, Thread, Timer
 
 from hermes_sdk.memory import spawn_context_thread
 
@@ -121,43 +119,26 @@ def route_id(config):
 
 
 def resolve_api_key(config, hermes_home=None, *, secrets=None):
-    """Resolve the profile-scoped OpenCode Go credential without reading `.env` files.
+    """Resolve the profile-scoped OpenCode Go credential through Hermes's SDK.
 
-    Prefers Hermes's public SDK `Services.secrets` reader (`secrets.get(name)`),
-    which enforces profile isolation under multiplexing. When `secrets` is not
-    available (standalone `MemoryProvider.initialize()`), falls back to
-    `os.environ` ONLY when both `hermes_home` and `HERMES_HOME` resolve to the
-    same path so a launch profile's key never leaks into a routed profile.
+    Reads exclusively from Hermes's public SDK `Services.secrets` interface
+    (`secrets.get(name)`), which enforces profile isolation under multiplexing.
+    Never reads `.env`, `auth.json`, or `os.environ` directly (catalog rule 11).
     """
     if not config or config.get("provider") != "opencode-go":
         return None
+    if secrets is None or not callable(getattr(secrets, "get", None)):
+        return None
     names = ("ELLIE_OPENCODE_GO_API_KEY", "OPENCODE_GO_API_KEY")
     scoped = None
-    if secrets is not None and callable(getattr(secrets, "get", None)):
-        for name in names:
-            try:
-                val = secrets.get(name)
-            except Exception:
-                val = None
-            if isinstance(val, str) and val.strip():
-                scoped = val
-                break
-    elif hermes_home:
-        launch_raw = (os.environ.get("HERMES_HOME") or "").strip()
-        if launch_raw:
-            try:
-                same_home = (
-                    Path(os.path.expanduser(str(hermes_home))).resolve()
-                    == Path(os.path.expanduser(launch_raw)).resolve()
-                )
-            except OSError:
-                same_home = False
-            if same_home:
-                for name in names:
-                    val = os.environ.get(name)
-                    if val:
-                        scoped = val
-                        break
+    for name in names:
+        try:
+            val = secrets.get(name)
+        except Exception:
+            val = None
+        if isinstance(val, str) and val.strip():
+            scoped = val
+            break
     if not isinstance(scoped, str):
         return None
     cleaned = scoped.strip()
@@ -337,7 +318,17 @@ def parse_answer(text):
 
 
 class Curator:
-    def __init__(self, engine, config, *, api_key=None, llm=None, ready=None):
+    def __init__(
+        self,
+        engine,
+        config,
+        *,
+        api_key=None,
+        get_api_key=None,
+        llm=None,
+        ready=None,
+        inherit_context=True,
+    ):
         self.owner = uuid.uuid4().hex
         self.engine = engine
         self.config = config
@@ -347,9 +338,7 @@ class Curator:
         self._paused_reason = None
         self.share_existing_facts = bool(config.get("share_existing_facts", False))
         self.api_key = api_key
-        self.missing_credential = (
-            self.config.get("provider") == "opencode-go" and not self.api_key
-        )
+        self._get_api_key = get_api_key
         self.stop = Event()
         self.wake = Event()
         self.guard = Lock()
@@ -359,7 +348,21 @@ class Curator:
         self.active_token = None
         self.active_conn = None
         self.last_heartbeat = 0.0
-        if config["provider"] == "hermes" and llm is None:
+        self._producer_only = (
+            (config["provider"] == "hermes" and llm is None)
+            or (
+                config["provider"] == "opencode-go"
+                and api_key is None
+                and get_api_key is None
+            )
+        )
+        self.missing_credential = (
+            self.config.get("provider") == "opencode-go"
+            and get_api_key is None
+            and api_key is not None
+            and not self._current_api_key()
+        )
+        if self._producer_only:
             # The memory factory receives no SDK services. It owns capture and
             # active-turn markers; the SDK activation consumes the SQLite queue.
             self.thread = None
@@ -370,8 +373,20 @@ class Curator:
                 "Ellie background curation disabled for this profile: missing scoped OpenCode Go credential"
             )
         else:
-            self.thread = spawn_context_thread(self._run, name="ellie-curator")
+            if inherit_context:
+                self.thread = spawn_context_thread(self._run, name="ellie-curator")
+            else:
+                self.thread = Thread(target=self._run, name="ellie-curator", daemon=True)
             self.thread.start()
+
+    def _current_api_key(self):
+        raw = self._get_api_key() if self._get_api_key is not None else self.api_key
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        if not cleaned or "\r" in cleaned or "\n" in cleaned:
+            return None
+        return cleaned
 
     def _set_conn(self, conn):
         with self.guard:
@@ -429,7 +444,7 @@ class Curator:
                 self.engine.call("release", token=token, failed=False)
             except RuntimeError:
                 LOG.warning("Ellie lease will expire automatically")
-        if self.thread is not None or self.config["provider"] == "hermes":
+        if self.thread is not None or self._producer_only:
             try:
                 self.engine.call("activity", token=self.owner, active=False)
             except RuntimeError:
@@ -457,6 +472,11 @@ class Curator:
                 if self.ready is not None:
                     self.ready()
                     self._paused_reason = None
+                elif (
+                    self.config["provider"] == "opencode-go"
+                    and not self._current_api_key()
+                ):
+                    raise RoutePausedError("OpenCode Go credential unavailable")
                 batch = self.engine.call(
                     "claim",
                     route=self.route,
@@ -500,10 +520,15 @@ class Curator:
                     return
                 self.active_token = token
             try:
+                request_key = None
+                if self.config["provider"] == "opencode-go":
+                    request_key = self._current_api_key()
+                    if not request_key:
+                        raise RoutePausedError("OpenCode Go credential unavailable")
                 answer = complete(
                     self.config,
                     batch,
-                    api_key=self.api_key,
+                    api_key=request_key,
                     on_conn=self._set_conn,
                     **({"llm": self.llm} if self.llm is not None else {}),
                 )

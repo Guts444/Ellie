@@ -826,27 +826,44 @@ class HostCurator:
         self.worker = None
         self.closed = False
 
+    def _resolve_secret(self):
+        return resolve_api_key(
+            self.config, self.home, secrets=getattr(self.services, "secrets", None)
+        )
+
+    def current_api_key(self):
+        if self.closed or Path(self.services.profile_home).resolve() != self.home:
+            self.api_key = None
+            return None
+        key = self._resolve_secret()
+        self.api_key = key
+        return key
+
     def check_ready(self):
         if self.closed or Path(self.services.profile_home).resolve() != self.home:
+            self.api_key = None
             raise RoutePausedError("Profile no longer active")
         if not _selected_memory(self.home):
+            self.api_key = None
             raise RoutePausedError("Ellie is no longer the selected memory provider")
         try:
             current = settings(self.home / "plugin-data" / "ellie")
         except (OSError, ValueError) as exc:
+            self.api_key = None
             raise RoutePausedError("Curation settings unavailable") from exc
         if current != self.config:
+            self.api_key = None
             raise RoutePausedError("Curation settings changed")
         if self.config["provider"] == "opencode-go":
-            key = resolve_api_key(
-                self.config, self.home, secrets=getattr(self.services, "secrets", None)
-            )
+            key = self._resolve_secret()
             if not key:
+                self.api_key = None
                 raise RoutePausedError("OpenCode Go credential unavailable")
             self.api_key = key
         else:
             _confirmed_route(self.services, self.config, home=self.home)
         if self.closed:
+            self.api_key = None
             raise RoutePausedError("Profile no longer active")
 
     def complete(self, messages):
@@ -865,34 +882,39 @@ class HostCurator:
             if self.closed:
                 return
             if self.worker is None:
-                engine = Engine(self.home)
                 if (
                     not _selected_memory(self.home)
-                    or settings(engine.directory) != self.config
+                    or settings(self.home / "plugin-data" / "ellie") != self.config
                 ):
                     return
-                if self.config["provider"] == "opencode-go":
-                    key = resolve_api_key(
-                        self.config,
-                        self.home,
-                        secrets=getattr(self.services, "secrets", None),
-                    )
-                    if not key:
-                        return
-                    self.api_key = key
-                    self.worker = Curator(
-                        engine, self.config, api_key=key, ready=self.check_ready
-                    )
-                else:
-                    self.worker = Curator(
-                        engine, self.config, llm=self.complete, ready=self.check_ready
-                    )
+                engine = Engine(self.home)
+                try:
+                    if self.config["provider"] == "opencode-go":
+                        self.worker = Curator(
+                            engine,
+                            self.config,
+                            get_api_key=self.current_api_key,
+                            ready=self.check_ready,
+                            inherit_context=False,
+                        )
+                    else:
+                        self.worker = Curator(
+                            engine,
+                            self.config,
+                            llm=self.complete,
+                            ready=self.check_ready,
+                            inherit_context=False,
+                        )
+                except Exception:
+                    engine.close()
+                    raise
             else:
                 self.worker.schedule()
 
     def close(self):
         with self.guard:
             self.closed = True
+            self.api_key = None
             if self.worker is not None:
                 self.worker.close()
                 self.worker.engine.close()
@@ -933,16 +955,17 @@ def register_wizard(plugin):
             if not cfg or not _selected_memory(home):
                 return
             if cfg["provider"] == "opencode-go":
-                # When EllieMemory's same-home env fallback has no key (e.g. routed profile
-                # or Hermes secret-source vault), serve direct OpenCode Go curation via the
-                # public SDK `Services.secrets` reader without touching `.env` files.
-                if resolve_api_key(cfg, home) is not None:
-                    return
+                # The SDK activation is the sole consumer for direct OpenCode Go
+                # curation so credentials always resolve live through `Services.secrets`
+                # in both in-process and hosted isolation.
                 api_key = resolve_api_key(
                     cfg, home, secrets=getattr(ctx.services, "secrets", None)
                 )
                 if not api_key:
-                    return
+                    LOG.warning(
+                        "Ellie curation paused: missing scoped OpenCode Go credential. Configure it in Hermes or check %s ellie status.",
+                        cli,
+                    )
                 consumer = HostCurator(ctx.services, cfg, None, api_key=api_key)
                 active[home] = consumer
 
