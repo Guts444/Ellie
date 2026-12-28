@@ -30,12 +30,27 @@ def lifecycle_report(record, tape):
         return f"{sum(vals):,}"
 
     mode = (
-        "Live requests"
+        "Live model-driven curation"
         if record["mode"] == "live"
-        else "Offline replay of previously recorded requests"
+        else "Offline replay of previously recorded proposals"
+    )
+    heading = (
+        "## Live automatic curation in Ellie"
+        if record["mode"] == "live"
+        else "## Recorded proposal replay in Ellie"
+    )
+    usage_heading = (
+        "### Live usage"
+        if record["mode"] == "live"
+        else "### Source tape usage (offline replay uses 0 tokens)"
+    )
+    usage_line = (
+        f"OpenCode Go reported {tokens('prompt_tokens')} input tokens, {tokens('completion_tokens')} completion tokens and {tokens('total_tokens')} total tokens. Median request time was {median(req['request_ms'] for req in tape.values()) / 1000:.2f} s (excluding idle wait)."
+        if record["mode"] == "live"
+        else f"Offline replay consumed **0 provider tokens**; the replayed v1 source tape originally reported {tokens('prompt_tokens')} input tokens, {tokens('completion_tokens')} completion tokens and {tokens('total_tokens')} total tokens."
     )
     lines = [
-        "## Automatic curation in Ellie",
+        heading,
         "",
         f"{mode} · {record['model']} · {len(tape)} batches · {len(names)} independent profiles",
         "",
@@ -53,9 +68,9 @@ def lifecycle_report(record, tape):
         f"| Both revisions absent after forgetting and restarting | {total('erased')}/3 |",
         f"| Unrelated current facts retained | {total('controls_kept')}/9 |",
         "",
-        "### Recorded live usage",
+        usage_heading,
         "",
-        f"OpenCode Go reported {tokens('prompt_tokens')} input tokens, {tokens('completion_tokens')} completion tokens and {tokens('total_tokens')} total tokens. Median request time was {median(req['request_ms'] for req in tape.values()) / 1000:.2f} s. This excludes the idle wait. Offline replay consumes zero provider tokens.",
+        usage_line,
     ]
     for profile in profiles:
         if profile["missing"] or profile["extra"]:
@@ -74,14 +89,31 @@ def render(out):
     saved = out / "proposals.json"
     tape = load(saved if lifecycle["mode"] == "live" and saved.is_file() else REPLAY)
     versions = {r["system"]: r["version"] for r in records}
+    sem_rt = next(
+        (r.get("runtime") or {} for r in records if r["system"] == "semantic"), {}
+    )
+    label = out.name if out.name.startswith("v") and out.name[1:].isdigit() else "v2"
+    rt_bits = [
+        f"{k} {sem_rt[k]}"
+        for k in ("python", "onnxruntime", "tokenizers", "numpy")
+        if sem_rt.get(k)
+    ]
+    rt_suffix = f" · native Python ({', '.join(rt_bits)})" if rt_bits else ""
+    replay_path = out / "lifecycle-replay.json"
+    replay_lines = (
+        ["", *lifecycle_report(load(replay_path), load(REPLAY))]
+        if replay_path.is_file() and lifecycle["mode"] == "live"
+        else []
+    )
     lines = [
-        "# Ellie memory evaluation · v1",
+        f"# Ellie memory evaluation · {label}",
         "",
-        f"Hermes {versions['hermes']} · Mem0 {versions['mem0']} local · {sum(len(r['rows']) for r in records):,} timed searches · 24 topics · 3 orderings",
+        f"Hermes {versions['hermes']} · Mem0 {versions['mem0']} local{rt_suffix} · {sum(len(r['rows']) for r in records):,} timed searches · 24 topics · 3 orderings",
         "",
-        "Retrieval uses raw history with automatic curation disabled. The separate lifecycle experiment tests Ellie with curation enabled. All conversations are synthetic. These metrics score retrieved evidence and stored facts, not generated answers.",
+        "Raw retrieval runs with automatic curation disabled. The separate lifecycle track evaluates automatic curation (either live model requests or offline replay of recorded proposals, labeled below). All conversations are synthetic. These metrics score retrieved evidence and stored facts, not generated answers.",
         "",
         *retrieval_report(records),
+        *replay_lines,
         "",
         *lifecycle_report(lifecycle, tape),
     ]

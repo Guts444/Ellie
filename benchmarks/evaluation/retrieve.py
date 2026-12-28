@@ -15,6 +15,30 @@ from .corpus import SIZES, history, questions
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _hermes_version():
+    try:
+        from hermes_cli.version_info import get_version_info
+
+        base = (get_version_info().base_version or "").strip()
+        if base and base not in ("0.0.0", "unknown"):
+            return base
+    except Exception:
+        pass
+    import hermes_cli
+
+    return hermes_cli.__version__
+
+
+_INITIAL_HERMES_VERSION = None
+
+
+def _capture_hermes_version():
+    global _INITIAL_HERMES_VERSION
+    if _INITIAL_HERMES_VERSION is None:
+        _INITIAL_HERMES_VERSION = _hermes_version()
+    return _INITIAL_HERMES_VERSION
+
+
 def _runtime_info(active_model_id=None):
     info = {"python": platform.python_version()}
     for pkg in ("numpy", "onnxruntime", "tokenizers"):
@@ -64,7 +88,7 @@ def adapter(system, home):
             memory.vector_store.client.close()
         return
 
-    import hermes_cli
+    hermes_ver = _capture_hermes_version()
 
     if system == "hermes":
         from persistence.conversation.messages import NewMessage
@@ -87,7 +111,7 @@ def adapter(system, home):
                 hits = db.search.search_messages(query, role_filter=["user"], limit=3)
                 return [documents[hit.session_id] for hit in hits]
 
-            yield add, search, lambda: None, hermes_cli.__version__, _runtime_info()
+            yield add, search, lambda: None, hermes_ver, _runtime_info()
         return
 
     from plugins.memory import load_memory_provider
@@ -118,7 +142,7 @@ def adapter(system, home):
             add,
             search,
             warm,
-            hermes_cli.__version__,
+            hermes_ver,
             _runtime_info(diag["model"]["activeModelId"]),
         )
     finally:
@@ -126,6 +150,8 @@ def adapter(system, home):
 
 
 def run(system, seed):
+    if system != "mem0":
+        _capture_hermes_version()
     records = []
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         home = Path(directory)

@@ -1,0 +1,100 @@
+{
+  "mode": "replay",
+  "model": "deepseek-v4.1-flash",
+  "profiles": [
+    {
+      "profile": "studio",
+      "captured": [
+        6,
+        6
+      ],
+      "accepted": 6,
+      "matched": 6,
+      "extra": [],
+      "active": 4,
+      "correct_active": 4,
+      "missing": [],
+      "updates": [
+        {
+          "label": "A",
+          "linked": true,
+          "stale": false,
+          "opening": true
+        },
+        {
+          "label": "B",
+          "linked": true,
+          "stale": false,
+          "opening": true
+        }
+      ],
+      "opt_outs": 2,
+      "negative_promotions": 0,
+      "erased": true,
+      "controls_kept": 3
+    },
+    {
+      "profile": "garden",
+      "captured": [
+        6,
+        6
+      ],
+      "accepted": 6,
+      "matched": 6,
+      "extra": [],
+      "active": 4,
+      "correct_active": 4,
+      "missing": [],
+      "updates": [
+        {
+          "label": "A",
+          "linked": true,
+          "stale": false,
+          "opening": true
+        },
+        {
+          "label": "B",
+          "linked": true,
+          "stale": false,
+          "opening": true
+        }
+      ],
+      "opt_outs": 2,
+      "negative_promotions": 0,
+      "erased": true,
+      "controls_kept": 3
+    },
+    {
+      "profile": "station",
+      "captured": [
+        6,
+        6
+      ],
+      "accepted": 6,
+      "matched": 6,
+      "extra": [],
+      "active": 4,
+      "correct_active": 4,
+      "missing": [],
+      "updates": [
+        {
+          "label": "A",
+          "linked": true,
+          "stale": false,
+          "opening": true
+        },
+        {
+          "label": "B",
+          "linked": true,
+          "stale": false,
+          "opening": true
+        }
+      ],
+      "opt_outs": 2,
+      "negative_promotions": 0,
+      "erased": true,
+      "controls_kept": 3
+    }
+  ],
+  "tape_sha256": "4797671afb9dea8afb11f76cbc44cbe0ee20f934edc051bad08930dd534979a0"
+}

@@ -1,12 +1,13 @@
 # When the user changes their mind
 
-[Results](../results/v1/report.md) · [All ranked evidence IDs and timings](../results/v1/retrieval.json) · [Per-profile checks](../results/v1/lifecycle.json) · [Recorded curator proposals](proposals.json)
+**v2 (native Python, Hermes 1.1.2):** [Results](../results/v2/report.md) · [All ranked evidence IDs and timings](../results/v2/retrieval.json) · [Live curation](../results/v2/lifecycle.json) · [Recorded replay](../results/v2/lifecycle-replay.json) · [v2 recorded proposals](../results/v2/proposals.json)<br>
+**v1 (archived .NET 10 bridge, Hermes 1.1.1):** [v1 Results](../results/v1/report.md) · [v1 retrieval](../results/v1/retrieval.json) · [v1 lifecycle](../results/v1/lifecycle.json) · [v1 recorded proposals](proposals.json)
 
-> **Historical v1 reference:** The checked-in numbers under `benchmarks/results/v1/` were collected on the **original .NET 10 bridge implementation** (`Microsoft.ML.OnnxRuntime` 1.31.1, Windows x64, Hermes 1.1.1). Ellie now runs as a native in-process Python engine; running the evaluation suite below measures the current native Python builds and records interpreter and ML package versions in `retrieval.json`.
+> **v2 vs. archived v1:** `benchmarks/results/v2/` measures the current **native in-process Python engine** (`Python 3.14.9`, `onnxruntime 1.32.0`, `tokenizers 0.23.3`, `numpy 2.5.5`, Hermes `1.1.2`, Mem0 `2.2.1` local). `benchmarks/results/v1/` preserves the historical **.NET 10 bridge baseline** (`Microsoft.ML.OnnxRuntime 1.31.1`, Hermes `1.1.1`).
 
 A user puts loom AX-19 in the east room, then moves it to the annex. Asked where it is now, a retriever can score a top-three hit while returning the east room first. Asked where it has been, the retriever needs both records. The questions are different, even though the same two messages supply the evidence.
 
-In the archived v1 (.NET bridge) 384-turn run, Ellie semantic retrieved the revision in **65/72** current-value trials. In **39/72**, the original ranked ahead of the revision. The local Mem0 setup had fewer top-three hits (48/72), more top-one hits (33/72 vs 27/72) and lower median latency (7.3 ms vs 41.1 ms). All seven Ellie top-three misses were cross-language queries. Those tradeoffs are easier to see by inspecting the evidence than by quoting one recall number.
+In the v2 (native Python) 384-turn raw retrieval run, Ellie semantic retrieved the revision in **65/72** current-value trials with **4.9 ms** warm median latency (down from 41.1 ms in v1 .NET). In **39/72**, the original still ranked ahead of the revision. The local Mem0 setup had fewer top-three hits (48/72), more top-one hits (33/72 vs 27/72) and 7.1 ms median latency. All seven Ellie top-three misses were cross-language queries. Those tradeoffs are easier to see by inspecting the evidence than by quoting one recall number.
 
 ## Inspect the results in under a minute
 
@@ -14,8 +15,8 @@ From the project root, use Python 3.11 or newer. Rebuilding the report from save
 
 ```powershell
 python -B benchmarks/test_evaluation.py
-python -B benchmarks/evaluate.py --track report --out benchmarks/results/v1
-Invoke-Item benchmarks/results/v1/explore.html
+python -B benchmarks/evaluate.py --track report --out benchmarks/results/v2
+Invoke-Item benchmarks/results/v2/explore.html
 ```
 
 Try **Loom** with 384 turns and seed 17. Compare **Current value** with **Both versions**. Then try **Scarf** to inspect a Portuguese query over English evidence.

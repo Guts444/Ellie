@@ -6,7 +6,7 @@
 > **Thursday** · “Correction: my favorite fruit is now a pear, no longer mango.”<br>
 > **Friday** · A search for *mango* returns the current preference first. Both original statements remain available until you forget them.
 
-Ellie is a native Python Hermes SDK memory provider using SQLite FTS5 and optional local ONNX embeddings. It requires no external database server, background daemon service, or .NET runtime. Tested on Windows x64 (Python 3.11 and 3.14) and WSL Linux (Ubuntu 24.04) against Hermes 1.1.0 and 1.1.1 (macOS and non-AVX-512 CPUs have not been formally verified yet). This preview targets one person using the CLI, TUI or Desktop. It ships without history, credentials, personality prompts, telemetry or external services.
+Ellie is a native Python Hermes SDK memory provider using SQLite FTS5 and optional local ONNX embeddings. It requires no external database server, background daemon service, or .NET runtime. Tested on Windows x64 (Python 3.11 and 3.14) and WSL Linux (Ubuntu 24.04) against Hermes 1.1.0, 1.1.1 and 1.1.2 (macOS and non-AVX-512 CPUs have not been formally verified yet). This preview targets one person using the CLI, TUI or Desktop. It ships without history, credentials, personality prompts, telemetry or external services.
 
 ## How it works
 
@@ -43,7 +43,10 @@ Hermes selects the memory provider and enables its extra commands separately. Th
 | OpenCode Go directly | Use an existing profile credential and the direct connector described below. |
 | Off | Keep completed history, search and explicit notes. No curator calls. |
 
-**Privacy and cost.** Automatic curation is opt-in. After eight idle seconds it sends excerpts from eligible conversations and up to 100 active facts to the selected route. Hermes manages credentials and potential fallback providers for Hermes-routed calls; a fallback can send data to another provider. If `config.yaml` sets an explicit routing override under `auxiliary.ellie_curator`, Ellie pauses curation without burning retries until that override is removed. For built-in providers chosen from the picker and sign-in/OAuth providers whose endpoint is hidden by Hermes, Ellie cannot fingerprint hidden endpoint overrides or account switches — re-run setup if you change accounts or endpoints. Use the direct local option if you need loopback-only requests. The interactive provider picker may query model catalogs; plugin startup, `status` and background curation do not probe custom endpoints. Setup does not run a paid test completion.
+**Privacy, disclosures and cost.**
+- **Network calls:** None by default. Explicit semantic setup downloads the pinned multilingual E5 model (~135 MB over HTTPS from `huggingface.co`, verified by SHA-256 and byte limits; conversation text never leaves the machine). Opt-in automatic curation sends bounded excerpts of eligible turns and up to 100 active route-scoped facts after eight idle seconds to the route you confirm (your selected Hermes provider/model, `127.0.0.1`, or `opencode.ai`). The interactive provider picker may query model catalogs; plugin startup, `status` and background curation do not probe custom endpoints. Setup does not run a paid test completion.
+- **Files and credentials:** Reads `<HERMES_HOME>/config.yaml` (to check `memory.provider`, `auxiliary.ellie_curator` overrides, and custom provider config declarations) and stores its SQLite database, settings and optional model cache under `<HERMES_HOME>/plugin-data/ellie`. Never reads `.env`, `auth.json`, browser profiles or keychains directly; optional direct OpenCode Go credentials are read through Hermes's SDK `Services.secrets` API (with a strict same-home environment fallback for standalone provider initialization). No shell commands, no external daemon, no telemetry and no self-updater.
+- **Background threads and routing:** Runs bounded in-process daemon threads for CPU embedding and (when opted in) idle curation, released cleanly on shutdown/unload. Hermes manages credentials and potential fallback providers for Hermes-routed calls; a fallback can send data to another provider. If `config.yaml` sets an explicit routing override under `auxiliary.ellie_curator`, Ellie pauses curation without burning retries until that override is removed. For built-in providers chosen from the picker and sign-in/OAuth providers whose endpoint is hidden by Hermes, Ellie cannot fingerprint hidden endpoint overrides or account switches — re-run setup if you change accounts or endpoints. Use the direct local option if you need loopback-only requests.
 
 **Restart Hermes** after setup. Run `hermes ellie status` to check the saved settings and queue, and `hermes memory status` to confirm provider selection. Try a simple preference in chat, let curation finish, and start a new session. If the route changes, run `hermes ellie setup` again. Existing queued excerpts stay with the original route. Reconfiguring replaces the curation settings, including advanced overrides, and keeps your stored memories.
 
@@ -124,7 +127,7 @@ By default Ellie stores completed turns and supports explicit notes without call
 {"enabled": true, "provider": "localhost", "model": "your-local-model", "port": 1234, "idle_seconds": 8}
 ```
 
-**OpenCode Go** · This option sends bounded conversation excerpts and `opencode-go`-scoped current fact text to OpenCode. Calls consume your account allowance. Put a dedicated `ELLIE_OPENCODE_GO_API_KEY` (or `OPENCODE_GO_API_KEY` fallback) in the selected profile's `.env` or launch environment. Keep credentials out of `curation.json` and the repository.
+**OpenCode Go** · This option sends bounded conversation excerpts and `opencode-go`-scoped current fact text to OpenCode. Calls consume your account allowance. Configure `ELLIE_OPENCODE_GO_API_KEY` (or `OPENCODE_GO_API_KEY` fallback) for the selected profile through Hermes (`hermes config set` or the profile environment); Ellie reads it via Hermes's SDK secret service and never reads `.env` or `auth.json` directly. Keep credentials out of `curation.json` and the repository.
 
 ```json
 {"enabled": true, "provider": "opencode-go", "model": "deepseek-v4.1-flash", "idle_seconds": 8}
@@ -159,23 +162,32 @@ Start fresh after editing. Erasure applies only to Ellie's database. It cannot r
 
 ## Evaluation
 
-**What happens when the user changes their mind?** The [evaluation suite](benchmarks/evaluation/README.md) includes an offline evidence explorer, [per-query results](benchmarks/results/v1/retrieval.json) and [a report with paired comparisons](benchmarks/results/v1/report.md). It uses 24 synthetic topics, three orderings and two history sizes. Each system receives the same user statements.
+**What happens when the user changes their mind?** The [evaluation suite](benchmarks/evaluation/README.md) compares **v2 (native Python, Hermes 1.1.2)** — [report](benchmarks/results/v2/report.md) · [per-query retrieval](benchmarks/results/v2/retrieval.json) · [live curation](benchmarks/results/v2/lifecycle.json) · [recorded replay](benchmarks/results/v2/lifecycle-replay.json) — alongside the preserved historical **v1 (.NET 10 bridge, Hermes 1.1.1)** baseline — [v1 report](benchmarks/results/v1/report.md) · [v1 retrieval](benchmarks/results/v1/retrieval.json). All runs use 24 synthetic topics, three orderings and two history sizes (96 and 384 turns). Each system receives the same user statements.
 
-> **Implementation note:** The archived `v1` results below were measured on the **original .NET 10 bridge implementation** (Hermes 1.1.1, Windows x64, `Microsoft.ML.OnnxRuntime` 1.31.1). They are preserved as the historical v1 baseline. Formal comparative benchmark measurements for the stabilized native Python engine will be published separately.
+### 1. Raw retrieval (curation off, v2 native Python at 384 turns)
 
-| Historical v1 (.NET bridge) raw retrieval at 384 turns | Revision first | Revision in top 3 | Both versions in top 3 on change questions | Median lookup |
-|---|---:|---:|---:|---:|
-| Ellie semantic (v1 .NET) | 27/72 | 65/72 | 54/72 | 41.1 ms |
-| Ellie keyword (v1 .NET) | 26/72 | 48/72 | 45/72 | 32.1 ms |
-| Mem0 local | 33/72 | 48/72 | 48/72 | 7.3 ms |
-| Hermes history | 24/72 | 42/72 | 39/72 | 1.5 ms |
+Measured on Windows x64, Python 3.14.9, `onnxruntime` 1.32.0, `tokenizers` 0.23.3, `numpy` 2.5.5, Hermes 1.1.2, Mem0 2.2.1 local:
 
-With curation off, Ellie semantic often retrieved both versions but ranked the old statement ahead of the correction in 39/72 current-value trials. All seven top-three misses were cross-language questions. These are evidence rankings on repeated synthetic topics. Answer accuracy remains unmeasured.
+| System (384 turns, raw retrieval) | Revision first (@1) | Revision in top 3 (@3) | Old ahead | Both versions (@3) | MRR@3 | Warm p50 / p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| Ellie semantic (v2 Python) | 27/72 | 65/72 | 39/72 | 54/72 | 0.630 | 4.9 / 6.2 ms |
+| Ellie keyword (v2 Python) | 26/72 | 48/72 | 24/72 | 45/72 | 0.505 | 0.9 / 1.1 ms |
+| Mem0 2.2.1 local | 33/72 | 48/72 | 21/72 | 48/72 | 0.562 | 7.1 / 11.0 ms |
+| Hermes 1.1.2 history | 24/72 | 42/72 | 18/72 | 39/72 | 0.444 | 1.7 / 2.3 ms |
 
-In a separate **automatic curation** run (also captured in v1), DeepSeek V4.1 Flash processed six synthetic batches. Ellie linked 6/6 corrections, promoted 0/18 distractor turns to facts and passed 3/3 targeted deletion checks after restart. The suite can replay the [recorded proposals](benchmarks/evaluation/proposals.json) offline against the current native Python engine. The other systems were evaluated on retrieval only.
+Ranking counts match the archived [v1 .NET bridge run](benchmarks/results/v1/report.md) identically while warm median lookup dropped from `41.1 ms` to `4.9 ms` (semantic) and `32.1 ms` to `0.9 ms` (keyword) after removing the external bridge process. With curation off, Ellie semantic still ranks the older statement ahead of the revision in **39/72** current-value trials, and all seven top-three misses remain cross-language queries (`ride`, `scarf`, `tent`). These are evidence rankings on repeated synthetic topics; end-to-end answer accuracy is unmeasured.
 
-### Earlier single-message comparison (historical v1 .NET bridge)
+### 2. Recorded proposal replay vs. live automatic curation (Ellie only)
 
-On a 12-query synthetic follow-up (raw messages, curation off, v1 .NET bridge), Ellie semantic and local Mem0 both retrieved the intended user original in the top three for 11 queries (MRR@3 0.917). Native Hermes `search_messages` did so for 6 (MRR@3 0.458), and Ellie's keyword-only build did so for 5 (MRR@3 0.417). [See the fixtures, echoing-reply checks, cross-language misses and reproduction commands](benchmarks/README.md).
+The lifecycle track evaluates Ellie on three independent synthetic profiles (two seven-turn sessions each: English, Portuguese and language-switch; 18 labeled claims, 18 distractors, 6 corrections, 6 opt-outs, 3 targeted erasures). The other systems were evaluated on raw retrieval only.
+
+| Lifecycle track (v2 native Python) | Labeled claims | Distractors promoted | Corrections linked / stale | Opening prompt updated | Opt-outs excluded | Erased / controls kept | Provider usage |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Recorded proposal replay** (offline against v1 tape) | 18/18 | 0/18 | 6/6 · 0/6 | 6/6 | 6/6 | 3/3 · 9/9 | 0 tokens (deterministic engine check) |
+| **Live curation** (`deepseek-v4.1-flash`, OpenCode Go, 6 batches) | 18/18 | 0/18 | 6/6 · 0/6 | 6/6 | 6/6 | 3/3 · 9/9 | 10,283 total tokens · 3.42 s median |
+
+### Earlier single-message comparison
+
+Re-verified on native Python and Hermes 1.1.2 with identical ranks to the historical v1 baseline: on the 12-query synthetic follow-up (raw messages, curation off), Ellie semantic and local Mem0 both retrieved the intended user original in the top three for 11/12 queries (MRR@3 `0.917`), native Hermes `search_messages` for 6/12 (`0.458`), and Ellie keyword-only for 5/12 (`0.417`). [See the fixtures, echoing-reply checks, cross-language misses and reproduction commands](benchmarks/README.md).
 
 [Integration checks](docs/testing.md) · [Storage and worker design](docs/design.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
