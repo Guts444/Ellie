@@ -2,7 +2,7 @@
 
 The [memory evaluation suite](../benchmarks/evaluation/README.md) includes a separate scoring test and offline replay of recorded model proposals. The integration checks below exercise the plugin directly.
 
-Use Python 3.11 or 3.14 from a Hermes 1.1.1 environment. Run from the repository root with both plugin variants built (`python tools/build.py` and `python tools/build.py --keyword-only`). Point `PYTHONPATH` at a Hermes checkout if it is not already importable.
+Use Python 3.11 or 3.14 from a Hermes 1.1.0+ environment (verified on Hermes 1.1.0 and 1.1.1). Run from the repository root with both plugin variants built (`python tools/build.py` and `python tools/build.py --keyword-only`). Point `PYTHONPATH` at a Hermes checkout if it is not already importable.
 
 ```bash
 python -W error::ResourceWarning -B tests/integration.py dist/ellie
@@ -10,7 +10,21 @@ python -W error::ResourceWarning -B tests/integration.py dist-keyword/ellie
 hermes plugins validate --require-sdk ./ellie
 ```
 
-The integration suite uses fresh temporary Hermes homes and deterministic synthetic data (zero private profiles, credentials, or external network calls). Forty-four tests cover:
+Run the setup checks separately. The first suite covers cancellation, changing settings during setup, download integrity (including size caps and HTTPS-only redirects), corrupted local model repair, bundled-vs-corrupt-profile candidate agreement without deleting user files, lean-install YAML loading (`ruamel.yaml` without `PyYAML`), `tokenizers 0.x`/`1.x` compatibility, single static auxiliary task reload hygiene, `auxiliary.ellie_curator` routing override pauses and resumption, custom provider credential removal/rotation vs deliberately keyless local servers, per-`(port, model)` localhost queue isolation with parked legacy rows, late-completion discard after deselection, empty custom endpoint rejection, safe endpoint redaction and built-in/OAuth disclosures, `cli_prefix` propagation, disabling curation and keeping queued work with the selected model.
+
+```bash
+python -B tests/wizard.py
+python -B tests/hermes_wizard.py in_process
+python -B tests/hermes_wizard.py in_process --alternate
+python -B tests/hermes_wizard.py in_process --lifecycle
+python -B tests/hermes_wizard.py host
+python -B tests/hermes_wizard.py host --alternate
+python -B tests/hermes_wizard.py host --lifecycle
+```
+
+The Hermes checks run in separate processes with temporary profiles, synthetic credentials and a loopback model. They exercise the SDK command, simulated picker input, plugin reload, a captured turn, the turn-end hook and a SQLite fact read, plus `--lifecycle` checks covering zero-probe status/curation, reload task cleanup, `auxiliary.ellie_curator` routing override pauses (with and without reload), unnamed and named custom credential removal, deliberately keyless custom local servers, memory-provider and model switches without burning queue retry attempts, credential rotation, late-completion discard after mid-flight deselection with clean resumption, and unload during a slow/late model completion. They verify the requested URL, model, `temperature=0`, credential and fact. They do not measure extraction quality or certify every provider. Use the installed Hermes runtime for these checks. A development checkout pointed at a new temporary profile may bootstrap an isolated runtime during plugin discovery, exceeding the plugin worker timeout. Hermes may query model catalogs during interactive provider selection.
+
+The integration suite uses fresh temporary Hermes homes and deterministic synthetic data (zero private profiles, credentials, or external network calls). Forty-five tests cover:
 
 - SDK discovery, tool routing, indexed recall after restart, corrections, source erasure, and multi-turn same-session dependency erasure.
 - Hermes turn transforms (multimodal suffixes, `/skill` scaffolding, joint redaction, receipt-matched delayed duplicate turns), interrupted-retry and ambiguous note ownership.

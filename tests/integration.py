@@ -933,12 +933,13 @@ class EllieTests(unittest.TestCase):
 
         # Lease must be released on shutdown so a restart can claim immediately.
         p2 = self.provider("s2")
-        claim = p2.engine.call("claim", route="localhost")
+        local_route = p2.curator.route
+        claim = p2.engine.call("claim", route=local_route)
         self.assertIn("token", claim)
         # Expiring the lease before Apply must increment attempts and set backoff retry.
         self.sql("UPDATE queue SET expires=0")
         res = p2.engine.call(
-            "apply", token=claim["token"], facts=[], episode=[], route="localhost"
+            "apply", token=claim["token"], facts=[], episode=[], route=local_route
         )
         self.assertTrue(res["stale"])
         self.assertTrue(res["expired"])
@@ -2794,6 +2795,60 @@ class EllieTests(unittest.TestCase):
             self.assertIsNone(
                 ref_real(), "Idle worker retained real embedded text after completion"
             )
+
+    def test_bundled_semantic_bypasses_corrupt_profile_copy_and_recalls_after_restart(
+        self,
+    ):
+        if KEYWORD:
+            return
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        # Plant truncated/corrupt model files in the profile cache while running a valid semantic bundle.
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "config.yaml").write_text(
+            "memory:\n  provider: ellie\n", encoding="utf-8"
+        )
+        directory = self.home / "plugin-data" / "ellie"
+        profile_model = directory / "models" / "multilingual-e5-small"
+        profile_model.mkdir(parents=True, exist_ok=True)
+        for fname in ("model.onnx", "tokenizer.json"):
+            (profile_model / fname).write_bytes(b"truncated")
+
+        p = self.provider("s1")
+        pkg_name = p.__class__.__module__
+        wizard_mod = sys.modules.get(f"{pkg_name}.wizard")
+        self.assertIsNotNone(wizard_mod)
+        ctx = SimpleNamespace(
+            services=SimpleNamespace(profile_home=self.home, models=Mock()),
+            ui=Mock(interactive=True),
+            echo=Mock(),
+        )
+        ctx.ui.choose.side_effect = ["semantic", "off"]
+        ctx.ui.confirm.return_value = True
+        res = wizard_mod.setup(ctx, {})
+        self.assertIsInstance(res, str)
+        self.assertIn("Saved", res)
+        st = wizard_mod.status(ctx, {})
+        self.assertIsInstance(st, str)
+        self.assertIn("semantic assets present", st)
+        # User's damaged profile files must not be deleted.
+        self.assertEqual((profile_model / "model.onnx").read_bytes(), b"truncated")
+        p.shutdown()
+
+        # Restart and verify diagnostics + actual semantic retrieval succeed on the bundled model.
+        p2 = self.provider("s2")
+        diag = p2.engine.call("diagnostics", verify=True)
+        self.assertEqual(diag["retrievalMode"], "semantic")
+        self.assertEqual(diag["model"]["state"], "ready")
+        p2.on_turn_start(1, "A bola amarela sumiu no jardim de casa.")
+        p2.sync_turn("A bola amarela sumiu no jardim de casa.", "Anotado.")
+        p2.shutdown()
+
+        p3 = self.provider("s3")
+        recalled = p3.prefetch("where did the yellow ball disappear", session_id="s3")
+        self.assertIn("bola amarela", recalled)
+        p3.shutdown()
 
 
 if __name__ == "__main__":

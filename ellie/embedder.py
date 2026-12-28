@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import importlib.util
+import json
 import math
 import os
 import platform
@@ -16,7 +17,8 @@ from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 from typing import Any
 
-REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
+from .assets import FILES, REVISION, sizes_match
+
 LEGACY_MODEL_ID = f"intfloat/multilingual-e5-small/{REVISION}/q8-mean-l2-v1"
 ENCODER_VERSION = "py-v2"
 MODEL_ID_PREFIX = (
@@ -24,8 +26,7 @@ MODEL_ID_PREFIX = (
 )
 # Keep MODEL_ID as an alias to the Python encoder prefix for callers referencing it directly.
 MODEL_ID = MODEL_ID_PREFIX
-_MODEL_SHA256 = "dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88"
-_TOKENIZER_SHA256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+_MODEL_SHA256, _TOKENIZER_SHA256 = (entry["Hash"] for entry in FILES)
 REQUIRED_SEMANTIC_PACKAGES = ("numpy", "onnxruntime", "tokenizers")
 FAILURE_RETRY_BACKOFF_SECONDS = 30.0
 MAX_PENDING_WORKER_JOBS = 16
@@ -92,12 +93,15 @@ def format_model_id(ort_version: str | None) -> str:
     return MODEL_ID_PREFIX
 
 
+def _bundled_model_directory() -> Path:
+    return Path(__file__).resolve().parent / "models" / "multilingual-e5-small"
+
+
 def _candidate_model_dirs() -> list[Path]:
     override = (os.environ.get("ELLIE_EMBEDDING_DIRECTORY") or "").strip()
     if override:
         return [Path(override)]
-    root = Path(__file__).resolve().parent
-    return [root / "models" / "multilingual-e5-small"]
+    return [_bundled_model_directory()]
 
 
 def default_model_directory() -> Path | None:
@@ -279,6 +283,20 @@ def reset_embedder_cache() -> None:
         _SHARED.clear()
 
 
+def _load_tokenizer(tokenizer_cls: Any, tok_path: Path) -> Any:
+    """Load tokenizer.json with truncation disabled across tokenizers 0.x and 1.x."""
+    tokenizer = tokenizer_cls.from_file(str(tok_path))
+    if callable(getattr(tokenizer, "no_truncation", None)):
+        tokenizer.no_truncation()
+        return tokenizer
+    if hasattr(tokenizer, "truncation"):
+        tokenizer.truncation = None
+    compile_fn = getattr(tokenizer, "compile", None)
+    if callable(compile_fn):
+        return compile_fn()
+    return tokenizer
+
+
 class LocalMemoryEmbedder:
     def __init__(self, directory: str | Path):
         self.directory = Path(directory).resolve()
@@ -322,8 +340,7 @@ class LocalMemoryEmbedder:
         self._has_token_type_ids = any(
             inp.name == "token_type_ids" for inp in self._session.get_inputs()
         )
-        self._tokenizer = Tokenizer.from_file(str(tok_path))
-        self._tokenizer.no_truncation()
+        self._tokenizer = _load_tokenizer(Tokenizer, tok_path)
         self.model_id = format_model_id(getattr(ort, "__version__", None))
         self._gate = Lock()
 
@@ -733,6 +750,62 @@ class DeferredEmbedder:
         }
 
 
-def default_embedder() -> DeferredEmbedder | None:
-    directory = default_model_directory()
+def _profile_settings(profile_dir: Path | None) -> dict:
+    if profile_dir is None:
+        return {}
+    try:
+        cfg = json.loads(
+            (profile_dir / "curation.json").read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def semantic_disabled_by_config(profile_dir: Path | None) -> bool:
+    return _profile_settings(profile_dir).get("semantic") is False
+
+
+def resolve_model_directory(profile_dir: Path | None = None) -> Path | None:
+    """Resolve the active local model directory with consistent setup/runtime precedence.
+
+    Precedence:
+    1. Disabled in profile curation.json (semantic: false) -> None.
+    2. Explicit ELLIE_EMBEDDING_DIRECTORY override (never bypassed).
+    3. Prefer the bundle unless setup verified a profile copy in its place.
+       Check sizes here and verify pinned hashes lazily before loading.
+    """
+    config = _profile_settings(profile_dir)
+    if config.get("semantic") is False:
+        return None
+    override = (os.environ.get("ELLIE_EMBEDDING_DIRECTORY") or "").strip()
+    if override:
+        path = Path(override)
+        if (path / "model.onnx").is_file() and (path / "tokenizer.json").is_file():
+            return path
+        return None
+    candidates: list[Path] = []
+    bundled = _bundled_model_directory()
+    if (bundled / "model.onnx").is_file() and (bundled / "tokenizer.json").is_file():
+        candidates.append(bundled)
+    if profile_dir is not None:
+        profile_model = profile_dir / "models" / "multilingual-e5-small"
+        if (
+            (profile_model / "model.onnx").is_file()
+            and (profile_model / "tokenizer.json").is_file()
+            and profile_model != bundled
+        ):
+            candidates.append(profile_model)
+    if not candidates:
+        return None
+    if config.get("prefer_profile_model") is True:
+        candidates.reverse()
+    for candidate in candidates:
+        if sizes_match(candidate):
+            return candidate
+    return candidates[0]
+
+
+def default_embedder(profile_dir: Path | None = None) -> DeferredEmbedder | None:
+    directory = resolve_model_directory(profile_dir)
     return DeferredEmbedder(directory) if directory is not None else None

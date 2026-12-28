@@ -15,6 +15,7 @@ from .embedder import (
     check_semantic_dependencies,
     default_embedder,
     dependency_versions,
+    semantic_disabled_by_config,
 )
 from .recall import HybridMemory, RecallSelection, _RecallChangedError
 from .store import ConversationStore, Evidence, Note, Proposal
@@ -90,13 +91,23 @@ def _parse_proposals(raw_facts) -> list[Proposal]:
     return out
 
 
-def _embedder_diagnostics(embedder, *, verify: bool = False) -> dict[str, Any]:
+def _embedder_diagnostics(
+    embedder, *, verify: bool = False, profile_dir: Path | None = None
+) -> dict[str, Any]:
     if embedder is not None and callable(getattr(embedder, "diagnostics", None)):
         return embedder.diagnostics(verify=verify)
     deps_ok, missing = check_semantic_dependencies()
     versions = dependency_versions()
     override = (os.environ.get("ELLIE_EMBEDDING_DIRECTORY") or "").strip()
-    reason = "missing_model_files" if override else "keyword_only_build"
+    if semantic_disabled_by_config(profile_dir):
+        reason = "disabled_in_settings"
+        error = None
+    elif override:
+        reason = "missing_model_files"
+        error = "The local memory model files are missing."
+    else:
+        reason = "keyword_only_build"
+        error = None
     return {
         "retrievalMode": "keyword",
         "retrievalReason": reason,
@@ -106,9 +117,7 @@ def _embedder_diagnostics(embedder, *, verify: bool = False) -> dict[str, Any]:
             "activeModelId": None,
             "filesPresent": False,
             "state": "absent",
-            "error": (
-                "The local memory model files are missing." if override else None
-            ),
+            "error": error,
         },
         "dependencies": {
             "available": deps_ok,
@@ -131,8 +140,8 @@ def diagnose_profile(
         else Path(home).resolve() / "plugin-data" / "ellie"
     )
     db_path = directory / "ellie.sqlite3"
-    embedder = default_embedder()
-    base = _embedder_diagnostics(embedder, verify=verify)
+    embedder = default_embedder(directory)
+    base = _embedder_diagnostics(embedder, verify=verify, profile_dir=directory)
     if not db_path.is_file():
         return {
             **base,
@@ -199,7 +208,9 @@ class Engine:
             if self._store is None:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 self._store = ConversationStore(self.directory / "ellie.sqlite3")
-                self._recall = HybridMemory(self._store, default_embedder())
+                self._recall = HybridMemory(
+                    self._store, default_embedder(self.directory)
+                )
             assert self._recall is not None
             return self._store, self._recall
 
@@ -378,7 +389,9 @@ class Engine:
         *,
         verify: bool = False,
     ) -> dict[str, Any]:
-        base = _embedder_diagnostics(recall.embedder, verify=verify)
+        base = _embedder_diagnostics(
+            recall.embedder, verify=verify, profile_dir=self.directory
+        )
         gen, rev = store.meta_snapshot()
         active_model = base["model"]["activeModelId"]
         return {

@@ -1883,10 +1883,13 @@ class ConversationStore:
                         now,
                     )
                     return {"next": nxt}
-                if target_route == "opencode-go" and not share_existing_facts:
+                if (
+                    target_route == "opencode-go" or target_route.startswith("hermes:")
+                ) and not share_existing_facts:
                     fact_rows = db.execute(
                         "SELECT id,key,text,kind,state,importance,at,until_at,through_id,replaces,reason "
-                        "FROM facts WHERE state='active' AND route='opencode-go' ORDER BY at DESC,id DESC LIMIT 100"
+                        "FROM facts WHERE state='active' AND route=? ORDER BY at DESC,id DESC LIMIT 100",
+                        (target_route,),
                     ).fetchall()
                 else:
                     fact_rows = db.execute(

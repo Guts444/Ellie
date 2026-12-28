@@ -15,6 +15,7 @@ from hermes_sdk.providers import MemoryProvider
 
 from .curator import Curator, resolve_api_key, settings
 from .engine import Engine
+from .wizard import register_wizard
 
 LOG = logging.getLogger(__name__)
 KINDS = ("profile", "preference", "relationship", "event", "episode")
@@ -837,3 +838,4 @@ class EllieMemory(MemoryProvider):
 
 plugin = Plugin()
 plugin.memory(EllieMemory)
+register_wizard(plugin)

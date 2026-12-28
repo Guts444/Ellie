@@ -14,7 +14,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_PYTHON_MODULES = (
     "__init__.py",
+    "assets.py",
     "brief.py",
+    "wizard.py",
     "curator.py",
     "embedder.py",
     "engine.py",
@@ -203,7 +205,15 @@ def _is_build_owned_package(target: Path, ellie_src: Path) -> bool:
 
     # Allow upgrading a legacy pre-marker default build under dist/ellie or
     # dist-keyword/ellie only after the full recursive tree check above passed.
-    required = (*REQUIRED_PYTHON_MODULES, *_REQUIRED_ROOT_FILES)
+    # An intact pre-wizard package lacks the two new setup modules.
+    required = (
+        *[
+            name
+            for name in REQUIRED_PYTHON_MODULES
+            if name not in {"wizard.py", "assets.py"}
+        ],
+        *_REQUIRED_ROOT_FILES,
+    )
     return target.resolve() in _default_packages() and all(
         _is_regular_file(target / name) for name in required
     )
@@ -295,6 +305,29 @@ def _validate_destination(
     return target
 
 
+def _strip_python_dependencies(manifest_text: str) -> str:
+    """Remove top-level ``python_dependencies`` (single-line flow or multi-line YAML block)."""
+    out: list[str] = []
+    skipping = False
+    for line in manifest_text.splitlines(keepends=True):
+        stripped = line.lstrip(" \t")
+        indent = len(line) - len(stripped)
+        if skipping:
+            if not stripped.strip() or stripped.startswith("#"):
+                continue
+            if indent > 0 or stripped.startswith("-"):
+                continue
+            skipping = False
+        if indent == 0 and re.match(
+            r"""^(?:python_dependencies|"python_dependencies"|'python_dependencies')[ \t]*:""",
+            line,
+        ):
+            skipping = True
+            continue
+        out.append(line)
+    return "".join(out)
+
+
 def build(
     *,
     keyword_only: bool = False,
@@ -322,7 +355,13 @@ def build(
         staging.mkdir(parents=False, exist_ok=False)
         for py_file in py_files:
             shutil.copy2(py_file, staging / py_file.name)
-        shutil.copy2(ellie_src / "plugin.yaml", staging / "plugin.yaml")
+        manifest_path = staging / "plugin.yaml"
+        shutil.copy2(ellie_src / "plugin.yaml", manifest_path)
+        if keyword_only:
+            manifest_path.write_text(
+                _strip_python_dependencies(manifest_path.read_text(encoding="utf-8")),
+                encoding="utf-8",
+            )
         for root_file in (*_REQUIRED_ROOT_FILES, *_OPTIONAL_ROOT_FILES):
             src = ROOT / root_file
             if _is_regular_file(src):

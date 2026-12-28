@@ -6,7 +6,7 @@
 > **Thursday** · “Correction: my favorite fruit is now a pear, no longer mango.”<br>
 > **Friday** · A search for *mango* returns the current preference first. Both original statements remain available until you forget them.
 
-Ellie is a native Python Hermes SDK memory provider using SQLite FTS5 and optional local ONNX embeddings. It requires no external database server, background daemon service, or .NET runtime. Tested on Windows x64 with Python 3.11 and Python 3.14 against Hermes 1.1.1 (non-Windows operating systems and non-AVX-512 CPUs have not been formally verified yet). This preview targets one person using the CLI, TUI or Desktop. It ships without history, credentials, personality prompts, telemetry or external services.
+Ellie is a native Python Hermes SDK memory provider using SQLite FTS5 and optional local ONNX embeddings. It requires no external database server, background daemon service, or .NET runtime. Tested on Windows x64 (Python 3.11 and 3.14) and WSL Linux (Ubuntu 24.04) against Hermes 1.1.0 and 1.1.1 (macOS and non-AVX-512 CPUs have not been formally verified yet). This preview targets one person using the CLI, TUI or Desktop. It ships without history, credentials, personality prompts, telemetry or external services.
 
 ## How it works
 
@@ -17,11 +17,41 @@ Ellie is a native Python Hermes SDK memory provider using SQLite FTS5 and option
 
 A model can misinterpret a real quote or pick a different key. Read [the design and limitations](docs/design.md) before using real conversations.
 
-## Install
+## Quick start
 
-Ellie supports **Python 3.11+** with the Hermes Python SDK. Choose either the **semantic** setup (local multilingual E5 embeddings + keyword recall) or the **keyword-only** setup (Python standard library only, zero optional ML packages).
+Use **Hermes 1.1.0+** with the Python plugin SDK and Python 3.11+. Start with a test profile (pass `-p <profile>` to every command when not using the default profile). Installing with `--enable` selects Ellie as that profile's memory provider. Hermes asks permission to prepare the Python dependencies (pass `--yes-deps` for non-interactive installs). Finish that step before running setup.
 
-### Option A · Semantic recall (recommended for cross-language and paraphrase lookup)
+Install the preview directly from GitHub. The plugin lives in the `ellie` subdirectory. This preview has no catalog listing.
+
+```bash
+hermes plugins install Guts444/Ellie/ellie --enable
+hermes plugins enable ellie
+hermes ellie setup
+```
+
+Hermes selects the memory provider and enables its extra commands separately. The first command may print Hermes's generic `hermes memory setup ellie` hint; with `--enable`, Ellie is already selected as the memory provider, so continue directly to `hermes plugins enable ellie` (to register the wizard and turn-end hook) and `hermes ellie setup`. If you installed without `--enable`, run `hermes memory setup ellie` before enabling. Use the same profile for each command.
+
+**Pick how Ellie searches.** Semantic search uses the CPU and a local multilingual E5 model. When needed (including repairing a missing or corrupted profile model), setup asks before downloading about 135 MB over HTTPS from Hugging Face into the profile, checks both file hashes and size limits, and loads the model. Keyword search skips the model download. A standard Git install declares three Python dependencies even if you later choose keyword search. For a smaller installation see the keyword build below.
+
+**Pick who curates memory.** Setup shows the current model when Hermes reports a specific route (unnamed `custom` endpoints require a configured base URL). You can also select a configured provider, choose or type a model ID, connect directly to a loopback server, use an existing OpenCode Go key, or leave curation off. Review the choices, safe endpoint summary and disclosures, and confirm. Cancelling leaves the prior settings in place.
+
+| Choice | What to expect |
+|---|---|
+| Current Hermes model | Reuse the selected profile's model and sign-in. A changed main provider, model, visible endpoint, explicit `auxiliary.ellie_curator` routing override, or detectable credential removal pauses curation without consuming retries until resolved or reconfirmed. Deliberately keyless custom/local servers keep working when configured without a key; where Hermes cannot attest to auth (such as `key_cmd` or hidden sign-in state), Ellie notes that limit in setup and status. |
+| Another Hermes model | Use a separate model for extraction without changing the chat model. The provider must support Hermes auxiliary calls and the model needs to return JSON. |
+| Local server | Send requests directly to an OpenAI-compatible service on `127.0.0.1` with no API key. Queue items and facts are scoped per `(port, model)`; historical `localhost` rows stay parked until cleared. Check whether your server forwards requests. |
+| OpenCode Go directly | Use an existing profile credential and the direct connector described below. |
+| Off | Keep completed history, search and explicit notes. No curator calls. |
+
+**Privacy and cost.** Automatic curation is opt-in. After eight idle seconds it sends excerpts from eligible conversations and up to 100 active facts to the selected route. Hermes manages credentials and potential fallback providers for Hermes-routed calls; a fallback can send data to another provider. If `config.yaml` sets an explicit routing override under `auxiliary.ellie_curator`, Ellie pauses curation without burning retries until that override is removed. For built-in providers chosen from the picker and sign-in/OAuth providers whose endpoint is hidden by Hermes, Ellie cannot fingerprint hidden endpoint overrides or account switches — re-run setup if you change accounts or endpoints. Use the direct local option if you need loopback-only requests. The interactive provider picker may query model catalogs; plugin startup, `status` and background curation do not probe custom endpoints. Setup does not run a paid test completion.
+
+**Restart Hermes** after setup. Run `hermes ellie status` to check the saved settings and queue, and `hermes memory status` to confirm provider selection. Try a simple preference in chat, let curation finish, and start a new session. If the route changes, run `hermes ellie setup` again. Existing queued excerpts stay with the original route. Reconfiguring replaces the curation settings, including advanced overrides, and keeps your stored memories.
+
+## Install from a local checkout
+
+The manual builds below are alternatives to installing from Git. Copy the package to the chosen profile before activation. The embedding runtime packages are optional for a manual keyword-only build.
+
+### Option A · Semantic recall
 
 1. **Download and SHA-256 verify the pinned embedding model** ([multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3), `onnx/model_qint8_avx512_vnni.onnx` + `onnx/tokenizer.json`) and build the plugin folder:
 
@@ -42,7 +72,7 @@ uv pip install --python <path-to-hermes-python> -r requirements-semantic.txt
 pip install -r requirements-semantic.txt
 ```
 
-`requirements-semantic.txt` installs `numpy`, `onnxruntime`, and `tokenizers`. If these packages are absent in a semantic bundle, Ellie skips hashing the model files and falls back automatically to keyword recall.
+`requirements-semantic.txt` installs `numpy`, `onnxruntime`, and `tokenizers`. Hermes can require the declared dependencies before loading a semantic build. If the running plugin cannot initialize the model, keyword recall remains available.
 
 3. **Copy `dist/ellie`** into a fresh Hermes test profile's `plugins` directory (verify `plugins/ellie/plugin.yaml` and `plugins/ellie/engine.py` exist).
 
@@ -54,7 +84,7 @@ No model download or extra Python packages are required:
 python tools/build.py --keyword-only
 ```
 
-(Or copy `ellie/` directly, or run `.\build.ps1 -KeywordOnly` on Windows PowerShell.) Copy `dist-keyword/ellie` into your test profile's `plugins` directory.
+On Windows PowerShell, run `.\build.ps1 -KeywordOnly` instead. Copy `dist-keyword/ellie` into your test profile's `plugins` directory.
 
 ### Activate and verify in Hermes
 
@@ -62,6 +92,8 @@ Select the test profile and activate Ellie:
 
 ```bash
 hermes memory setup ellie
+hermes plugins enable ellie
+hermes ellie setup
 hermes memory status
 ```
 
@@ -82,9 +114,9 @@ Existing profile databases (`plugin-data/ellie/ellie.sqlite3`) upgrade in place 
 - Incompatible derived vectors are never mixed with active query vectors and are rebuilt incrementally in bounded background slices without blocking startup.
 - Interrupted migrations resume cleanly on restart and honor erasure `generation` guards. Check progress with `manage.py --home <HERMES_HOME> diagnostics`.
 
-## Enable automatic curation
+## Manual curation settings
 
-By default Ellie stores completed turns and supports explicit notes without calling a second model. To enable background extraction, create `plugin-data/ellie/curation.json` **under the selected profile** and restart Hermes. Choose one configuration.
+By default Ellie stores completed turns and supports explicit notes without calling a second model. For direct connections you can skip the wizard and create `plugin-data/ellie/curation.json` **under the selected profile** and restart Hermes. Choose one configuration. For a Hermes-managed model use the wizard so it can record the chosen route without copying credentials.
 
 **Local server** · Set the model ID to one served by an OpenAI-compatible chat completions endpoint on 127.0.0.1.
 
