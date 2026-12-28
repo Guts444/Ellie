@@ -47,7 +47,7 @@ def check_build(system):
     if system == "semantic":
         import hashlib
 
-        model = package / "engine/Models/multilingual-e5-small"
+        model = package / "models/multilingual-e5-small"
         provenance = json.loads(
             (model / "provenance.json").read_text(encoding="utf-8-sig")
         )

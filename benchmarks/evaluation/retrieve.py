@@ -2,15 +2,29 @@
 
 import json
 import os
+import platform
 import shutil
 import tempfile
 import time
 from contextlib import contextmanager
+from importlib import metadata as importlib_metadata
 from pathlib import Path
 
 from .corpus import SIZES, history, questions
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _runtime_info(active_model_id=None):
+    info = {"python": platform.python_version()}
+    for pkg in ("numpy", "onnxruntime", "tokenizers"):
+        try:
+            info[pkg] = importlib_metadata.version(pkg)
+        except importlib_metadata.PackageNotFoundError:
+            pass
+    if active_model_id:
+        info["model_id"] = active_model_id
+    return info
 
 
 def sandbox(home, system):
@@ -45,7 +59,7 @@ def adapter(system, home):
             return [hit["memory"] for hit in hits]
 
         try:
-            yield add, search, lambda: None, version("mem0ai")
+            yield add, search, lambda: None, version("mem0ai"), _runtime_info()
         finally:
             memory.vector_store.client.close()
         return
@@ -73,7 +87,7 @@ def adapter(system, home):
                 hits = db.search.search_messages(query, role_filter=["user"], limit=3)
                 return [documents[hit.session_id] for hit in hits]
 
-            yield add, search, lambda: None, hermes_cli.__version__
+            yield add, search, lambda: None, hermes_cli.__version__, _runtime_info()
         return
 
     from plugins.memory import load_memory_provider
@@ -99,7 +113,14 @@ def adapter(system, home):
         return [row["Content"] for row in rows if row.get("Role") == "user"][:3]
 
     try:
-        yield add, search, warm, hermes_cli.__version__
+        diag = provider.engine.call("diagnostics")
+        yield (
+            add,
+            search,
+            warm,
+            hermes_cli.__version__,
+            _runtime_info(diag["model"]["activeModelId"]),
+        )
     finally:
         provider.shutdown()
 
@@ -109,7 +130,7 @@ def run(system, seed):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         home = Path(directory)
         sandbox(home, system)
-        with adapter(system, home) as (add, search, warm, version):
+        with adapter(system, home) as (add, search, warm, version, runtime):
             indexed = 0
             for size in SIZES:
                 turns = history(seed, size)
@@ -141,6 +162,7 @@ def run(system, seed):
                     {
                         "system": system,
                         "version": version,
+                        "runtime": runtime,
                         "seed": seed,
                         "size": size,
                         "incremental_seconds": round(ingest, 3),

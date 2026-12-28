@@ -1,6 +1,6 @@
 # Can the retriever find the original message?
 
-For changing preferences, stale evidence, cross-session curation, latency and deletion, see the [revision and lifecycle experiments](evaluation/README.md) and [full results](results/v1/report.md). This page covers the earlier single-message experiment.
+For changing preferences, stale evidence, cross-session curation, latency and deletion, see the [revision and lifecycle experiments](evaluation/README.md) and [full results](results/v1/report.md). This page covers the earlier single-message experiment (measured on the historical v1 .NET 10 bridge implementation; the script runs identically against the current native Python builds).
 
 Each question in [cases.py](cases.py) has one intended user message and a related distractor. All pairs are shuffled together with seed 44. Exact references, paraphrases and English–Portuguese queries have equal representation. Each system sees the same user text. A hit requires the intended original in the top one or three results. MRR@3 gives reciprocal rank for hits and zero for misses.
 

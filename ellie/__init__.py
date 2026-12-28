@@ -1,20 +1,20 @@
 """Hermes SDK provider for personal memory in Ellie."""
 
-from collections import deque
-from dataclasses import dataclass, field
 import json
 import logging
 import re
-from threading import Event, RLock
 import time
 import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from threading import Event, RLock
 
 from hermes_sdk import Plugin
 from hermes_sdk.memory import RecallStatus
 from hermes_sdk.providers import MemoryProvider
 
 from .curator import Curator, resolve_api_key, settings
-from .engine import EXE, Engine
+from .engine import Engine
 
 LOG = logging.getLogger(__name__)
 KINDS = ("profile", "preference", "relationship", "event", "episode")
@@ -63,11 +63,15 @@ def _valid_note_quote(message, quote, *, check_negation=True):
         if idx < 0:
             return False
         end = idx + len(norm_q)
-        left_ok = not starts_word or idx == 0 or not (
-            norm_msg[idx - 1].isalnum() or norm_msg[idx - 1] == "_"
+        left_ok = (
+            not starts_word
+            or idx == 0
+            or not (norm_msg[idx - 1].isalnum() or norm_msg[idx - 1] == "_")
         )
-        right_ok = not ends_word or end == len(norm_msg) or not (
-            norm_msg[end].isalnum() or norm_msg[end] == "_"
+        right_ok = (
+            not ends_word
+            or end == len(norm_msg)
+            or not (norm_msg[end].isalnum() or norm_msg[end] == "_")
         )
         if left_ok and right_ok:
             if not check_negation:
@@ -97,7 +101,9 @@ def _matches_transformed_turn(turn_message, sync_content):
     # 3. Joint secret redaction replacing bare tokens with "[redacted]".
     if "[redacted]" in sync_content:
         parts = sync_content.split("[redacted]")
-        if len(parts) >= 2 and all(parts[0] == "" or turn_message.startswith(parts[0]) for _ in (0,)):
+        if len(parts) >= 2 and all(
+            parts[0] == "" or turn_message.startswith(parts[0]) for _ in (0,)
+        ):
             cursor = 0
             matched = True
             for part in parts:
@@ -239,14 +245,10 @@ class EllieMemory(MemoryProvider):
         self._turn_seq = 0
 
     def is_available(self):
-        return EXE.is_file()
+        return True
 
     def unavailable_reason(self):
-        return (
-            ""
-            if self.is_available()
-            else "Install the published Windows x64 plugin folder with its engine."
-        )
+        return ""
 
     def _enter_foreground(self):
         with self.lock:
@@ -259,14 +261,23 @@ class EllieMemory(MemoryProvider):
     def _notify_erased(self):
         cb = None
         curator = None
+        engine = None
         with self.lock:
             self.erased = True
             self.current = None
             self.turns.clear()
+            self.brief_sources.clear()
+            self.session_sources.clear()
             curator = self.curator
+            engine = self.engine
             if not self.erased_notified and callable(self.notice_callback):
                 self.erased_notified = True
                 cb = self.notice_callback
+        if engine is not None:
+            try:
+                engine.invalidate_caches()
+            except Exception:
+                pass
         if curator is not None:
             curator.stop.set()
             curator.wake.set()
@@ -429,6 +440,10 @@ class EllieMemory(MemoryProvider):
                 brief=due,
                 opening=opening,
             )
+        except RuntimeError:
+            if self.closing.is_set():
+                return ""
+            raise
         finally:
             self._leave_foreground()
         with self.lock:
@@ -560,9 +575,7 @@ class EllieMemory(MemoryProvider):
             if len(indices) == 1:
                 matched = prune_through(queue, indices[0])
                 notes = (
-                    []
-                    if matched.blocked or is_bot
-                    else list(matched.notes.values())
+                    [] if matched.blocked or is_bot else list(matched.notes.values())
                 )
                 return matched, notes
             newest_idx = indices[-1]
@@ -635,7 +648,9 @@ class EllieMemory(MemoryProvider):
                 else:
                     curator.stop.set()
             except (OSError, ValueError):
-                LOG.warning("Ellie curation config unreadable; capturing turn without curation")
+                LOG.warning(
+                    "Ellie curation config unreadable; capturing turn without curation"
+                )
                 curator.stop.set()
         result = engine.call(
             "capture",
@@ -672,7 +687,13 @@ class EllieMemory(MemoryProvider):
                 engine = self.engine
                 if not engine or self.erased or self._preempt_waiters > 0:
                     return
-            res = engine.call("index", max=4)
+            remaining_s = max(0.05, deadline - time.monotonic())
+            try:
+                res = engine.call("index", max=4, timeout=remaining_s)
+            except RuntimeError:
+                if self.closing.is_set():
+                    return
+                raise
             if not res.get("pending"):
                 return
 

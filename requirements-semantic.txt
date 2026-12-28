@@ -1,0 +1,5 @@
+# Optional semantic recall dependencies for Ellie.
+# Keyword-only recall uses only the Python 3.11+ standard library and does not need these packages.
+numpy>=1.26
+onnxruntime>=1.18
+tokenizers>=0.19

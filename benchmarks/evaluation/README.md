@@ -2,9 +2,11 @@
 
 [Results](../results/v1/report.md) · [All ranked evidence IDs and timings](../results/v1/retrieval.json) · [Per-profile checks](../results/v1/lifecycle.json) · [Recorded curator proposals](proposals.json)
 
+> **Historical v1 reference:** The checked-in numbers under `benchmarks/results/v1/` were collected on the **original .NET 10 bridge implementation** (`Microsoft.ML.OnnxRuntime` 1.31.1, Windows x64, Hermes 1.1.1). Ellie now runs as a native in-process Python engine; running the evaluation suite below measures the current native Python builds and records interpreter and ML package versions in `retrieval.json`.
+
 A user puts loom AX-19 in the east room, then moves it to the annex. Asked where it is now, a retriever can score a top-three hit while returning the east room first. Asked where it has been, the retriever needs both records. The questions are different, even though the same two messages supply the evidence.
 
-In the 384-turn run, Ellie semantic retrieved the revision in **65/72** current-value trials. In **39/72**, the original ranked ahead of the revision. The local Mem0 setup had fewer top-three hits (48/72), more top-one hits (33/72 vs 27/72) and lower median latency (7.3 ms vs 41.1 ms). All seven Ellie top-three misses were cross-language queries. Those tradeoffs are easier to see by inspecting the evidence than by quoting one recall number.
+In the archived v1 (.NET bridge) 384-turn run, Ellie semantic retrieved the revision in **65/72** current-value trials. In **39/72**, the original ranked ahead of the revision. The local Mem0 setup had fewer top-three hits (48/72), more top-one hits (33/72 vs 27/72) and lower median latency (7.3 ms vs 41.1 ms). All seven Ellie top-three misses were cross-language queries. Those tradeoffs are easier to see by inspecting the evidence than by quoting one recall number.
 
 ## Inspect the results in under a minute
 
@@ -20,12 +22,12 @@ Try **Loom** with 384 turns and seed 17. Compare **Current value** with **Both v
 
 ## Run the experiments
 
-The reference run used Windows x64, Python 3.11 in Hermes 1.1.1, in-process plugins, .NET 10 and a separate Mem0 2.2.1 environment. Point `PYTHONPATH` at the Hermes checkout if it is not already importable. Use the Hermes interpreter for the runner. The build and dependency setup can download packages. Once set up, the default evaluation needs no API key.
+The archived `v1` reference run used Windows x64, Python 3.11 in Hermes 1.1.1, in-process plugins, the historical .NET 10 bridge, and a separate Mem0 2.2.1 environment. The current native Python engine runs directly in Python 3.11+ without .NET. Point `PYTHONPATH` at the Hermes checkout if it is not already importable. Use the Hermes interpreter (with `requirements-semantic.txt` installed) for the runner. The build and dependency setup can download packages. Once set up, the default evaluation needs no API key.
 
-```powershell
-.\tools\Fetch-MemoryModel.ps1
-.\build.ps1
-.\build.ps1 -KeywordOnly
+```bash
+python tools/fetch_model.py
+python tools/build.py
+python tools/build.py --keyword-only
 uv venv --python 3.11 .venv
 uv pip install --python .venv/Scripts/python.exe -r benchmarks/requirements.txt
 python -B benchmarks/evaluate.py
@@ -47,7 +49,7 @@ python -B benchmarks/evaluate.py --live --out artifacts/new-live-run
 - [Adapters](retrieve.py) receive the same user text. Ellie uses SDK prefetch with curation off, taking up to three user originals from its six-hit mixed-role output. Hermes uses raw `search_messages` with the user role and limit three. Mem0 uses local Qdrant with `infer=False`, user messages only, top three, the same quantized multilingual E5 encoder as Ellie and standard passage/query prefixes. Optional spaCy and FastEmbed BM25 are absent. Different candidate pools and filtering stages matter. This compares these retrieval paths only. It does not evaluate managed Mem0, Hermes Markdown memory or generated answers.
 - [Scoring](scoring.py) requires the exact source ID. Current @1 and @3 count a revision at or above the cutoff. MRR@3 averages reciprocal revision rank, with misses worth zero. Old ahead counts an original ahead of the revision, including cases with only the original. A double miss contributes zero to both old ahead and recall. Both @3 requires both versions on a change question. No credit is given for a semantically similar distractor.
 - Paired intervals average per-topic differences across shuffles, then resample 24 topics with replacement 5,000 times using seed 702. The bounds are nearest-rank 2.5th and 97.5th percentiles. Topic selection, correlated content, the small sample and repeated distractors limit inference. The intervals are descriptive and unadjusted for multiple comparisons.
-- Warm wall time includes each adapter's lookup and result extraction. It excludes startup, ingestion, vector indexing, a fixed warmup query, scoring and model answer generation. Each latency distribution pools 144 lookups per system and size. Ellie includes an engine process boundary and prompt rendering. The JSON also records incremental ingestion time per checkpoint. Absolute timing is machine dependent.
+- Warm wall time includes each adapter's lookup and result extraction. It excludes startup, ingestion, vector indexing, a fixed warmup query, scoring and model answer generation. Each latency distribution pools 144 lookups per system and size. Ellie includes prompt rendering (and, in the historical v1 .NET run, an external engine process boundary). The JSON also records incremental ingestion time per checkpoint and runtime library versions. Absolute timing is machine dependent.
 
 ### Experiment 2 · Background curation and forgetting
 

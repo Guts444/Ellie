@@ -15,7 +15,9 @@ from mem0.utils.factory import EmbedderFactory, LlmFactory
 from tokenizers import Tokenizer
 
 root = Path(__file__).resolve().parents[2]
-model = root / "dist/ellie/engine/Models/multilingual-e5-small"
+model = root / "dist/ellie/models/multilingual-e5-small"
+if not model.is_dir():
+    model = root / "models/multilingual-e5-small"
 
 
 class LocalE5(EmbeddingBase):

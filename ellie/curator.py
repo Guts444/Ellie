@@ -4,11 +4,11 @@ import http.client
 import json
 import logging
 import os
-from pathlib import Path
 import socket
-from threading import Event, Lock, Timer
 import time
 import uuid
+from pathlib import Path
+from threading import Event, Lock, Timer
 
 from hermes_sdk.memory import spawn_context_thread
 
@@ -56,7 +56,11 @@ def settings(directory):
             raise ValueError("idle_seconds must be an integer")
     if config["provider"] == "localhost" and "port" in config:
         port = config["port"]
-        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        if (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not (1 <= port <= 65535)
+        ):
             raise ValueError("port must be an integer between 1 and 65535")
     if "share_existing_facts" in config and not isinstance(
         config["share_existing_facts"], bool
@@ -217,7 +221,9 @@ def complete(config, batch, *, api_key=None, on_conn=None):
             raise RuntimeError("Missing OpenCode Go credential")
         headers["Authorization"] = "Bearer " + key
         headers["x-opencode-session"] = "ellie-" + uuid.uuid4().hex
-        conn = http.client.HTTPSConnection("opencode.ai", timeout=min(45, _remaining(deadline)))
+        conn = http.client.HTTPSConnection(
+            "opencode.ai", timeout=min(45, _remaining(deadline))
+        )
         path = "/inference/go/openai/v1/chat/completions"
         if config["model"] == "deepseek-v4.1-flash":
             payload["reasoning_effort"] = "low"
@@ -255,9 +261,7 @@ def complete(config, batch, *, api_key=None, on_conn=None):
             raise TimeoutError("Curator request exceeded deadline")
         if response.status != 200:
             raise RuntimeError(f"HTTP {response.status}")
-        raw = _read_bounded(
-            response, deadline, MAX_RESPONSE_BYTES, timed_out=timed_out
-        )
+        raw = _read_bounded(response, deadline, MAX_RESPONSE_BYTES, timed_out=timed_out)
         timer.cancel()
         with abort_lock:
             closed = True

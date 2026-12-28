@@ -1,31 +1,35 @@
 param(
-    [string]$Dotnet = "dotnet",
-    [string]$Runtime = "win-x64",
     [string]$ModelDirectory = "$PSScriptRoot/models/multilingual-e5-small",
-    [switch]$KeywordOnly
+    [switch]$KeywordOnly,
+    [string]$Out = ""
 )
 $ErrorActionPreference = 'Stop'
-$folder = if ($KeywordOnly) { "dist-keyword" } else { "dist" }
-$package = "$PSScriptRoot/$folder/ellie"
-$publish = "$PSScriptRoot/artifacts/engine"
-if (Test-Path $publish) { Remove-Item -Recurse -Force $publish }
-if (Test-Path $package) { Remove-Item -Recurse -Force $package }
-& $Dotnet publish "$PSScriptRoot/bridge/EllieBridge.csproj" -c Release -r $Runtime --self-contained true -o $publish
-if ($LASTEXITCODE) { throw 'Publish failed' }
-New-Item -ItemType Directory -Force "$package/engine" | Out-Null
-Get-ChildItem $publish -File | Where-Object { $_.Extension -notin '.pdb','.lib' } | Copy-Item -Destination "$package/engine"
-Copy-Item "$PSScriptRoot/ellie/*.py","$PSScriptRoot/ellie/plugin.yaml","$PSScriptRoot/LICENSE","$PSScriptRoot/THIRD_PARTY_NOTICES.md" -Destination $package
-if (Test-Path "$PSScriptRoot/README.md") { Copy-Item "$PSScriptRoot/README.md" $package }
-if (!$KeywordOnly) {
-    $destination = "$package/engine/Models/multilingual-e5-small"
-    New-Item -ItemType Directory -Force $destination | Out-Null
-    foreach ($file in 'model.onnx','tokenizer.json','provenance.json') {
-        Copy-Item "$ModelDirectory/$file" -Destination $destination
-    }
+$builder = Join-Path $PSScriptRoot 'tools/build.py'
+if (!(Test-Path -LiteralPath $builder -PathType Leaf)) {
+    throw "Missing build script: $builder"
 }
-foreach ($file in "EllieBridge.dll","EllieBridge.runtimeconfig.json") {
-    if ((Get-FileHash "$package/engine/$file").Hash -ne (Get-FileHash "$publish/$file").Hash) {
-        throw "Published file mismatch $file"
-    }
+
+$pyArgs = @('-B', $builder)
+if ($KeywordOnly) {
+    $pyArgs += '--keyword-only'
+} elseif ($ModelDirectory) {
+    $pyArgs += @('--model-dir', $ModelDirectory)
 }
-Write-Output "Plugin folder $package"
+if ($Out) {
+    $pyArgs += @('--out', $Out)
+}
+
+$pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+if ($pythonCmd) {
+    & $pythonCmd.Source @pyArgs
+} else {
+    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+    if (!$pyLauncher) {
+        throw "Python 3.11+ is required to run tools/build.py."
+    }
+    & $pyLauncher.Source -3 @pyArgs
+}
+$code = $LASTEXITCODE
+if ($code -ne 0) {
+    throw "Ellie build failed (exit code $code)."
+}
