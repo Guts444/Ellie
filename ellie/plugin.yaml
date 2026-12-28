@@ -1,0 +1,6 @@
+name: ellie
+version: "0.2.0"
+description: "Ellie personal memory with local multilingual recall and source-linked corrections."
+kind: exclusive
+optional_env: [OPENCODE_GO_API_KEY]
+provides_tools: [ellie_note, ellie_search]

@@ -1,0 +1,5 @@
+mem0ai==2.2.1
+qdrant-client==1.21.0
+numpy==2.4.3
+onnxruntime==1.27.0
+tokenizers==0.23.1
