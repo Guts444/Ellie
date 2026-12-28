@@ -167,7 +167,7 @@ public sealed partial class HybridMemory
         return pending.Length - rows.Count;
     }
 
-    public async Task<int> IndexPendingAsync(CancellationToken ct = default)
+    public async Task<int> IndexPendingAsync(int maxChunks = 64, CancellationToken ct = default)
     {
         if (embedder == null)
             return 0;
@@ -177,7 +177,7 @@ public sealed partial class HybridMemory
             var generation = store.Generation;
             var documents = store.RecallDocuments();
             var cached = store.RecallVectors(embedder.ModelId).ToDictionary(v => v.Identity);
-            return await IndexCoreAsync(documents, cached, generation, 64, ct);
+            return await IndexCoreAsync(documents, cached, generation, Math.Clamp(maxChunks, 1, 64), ct);
         }
         catch (Exception ex)
             when (ex
@@ -258,22 +258,34 @@ public sealed partial class HybridMemory
             }
             var terms = Terms(query);
             // Keep E5's similarity gaps. Equal reciprocal ranks over-reward a single
-            // accidental token in two otherwise unrelated messages. Reserve a larger
-            // bonus for exact technical identifiers and bound ordinary lexical support.
+            // accidental token in two otherwise unrelated messages. Reserve a bounded
+            // token-boundary bonus for code/part identifiers (mixed letter+digit or
+            // underscore-joined tokens, never plain numbers/years) and bound ordinary lexical support.
             var identifiers = Regex
                 .Matches(query, @"[\p{L}\p{N}][\p{L}\p{N}_.-]*[\p{L}\p{N}]")
                 .Select(m => m.Value)
-                .Where(t => t.Length >= 3 && t.Any(char.IsDigit))
+                .Where(t =>
+                    t.Length >= 3
+                    && ((t.Any(char.IsLetter) && t.Any(char.IsDigit)) || t.Contains('_'))
+                )
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Take(8)
+                .Select(t => new Regex(
+                    @"(?<![\p{L}\p{N}_-])" + Regex.Escape(t) + @"(?![\p{L}\p{N}_-])",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant
+                ))
                 .ToArray();
             double LexicalBonus(MemoryDocument doc, int rank)
             {
                 var body = doc.Text + " " + doc.Key;
-                if (identifiers.Any(t => body.Contains(t, StringComparison.OrdinalIgnoreCase)))
-                    return .35 / (1 + .01 * rank);
+                if (identifiers.Any(rx => rx.IsMatch(body)))
+                    return .15 / (1 + .01 * rank);
+                var bodyTokens = Regex
+                    .Matches(body, @"[^\W_]+")
+                    .Select(m => m.Value)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var coverage =
-                    terms.Count(t => body.Contains(t, StringComparison.OrdinalIgnoreCase))
-                    / (double)Math.Max(terms.Length, 1);
+                    terms.Count(bodyTokens.Contains) / (double)Math.Max(terms.Length, 1);
                 return (.003 + .015 * coverage) / (1 + .05 * rank);
             }
             var lexical = (
@@ -354,11 +366,16 @@ public sealed partial class HybridMemory
             ct.ThrowIfCancellationRequested();
             if (generation != store.Generation)
                 throw new OperationCanceledException("Memory changed during recall.", ct);
+            // Prefer user-authored originals over assistant echoes when scores are close.
+            static double RoleWeight(MemoryDocument d) =>
+                d.Kind == "message" && d.Text.StartsWith("assistant: ", StringComparison.Ordinal)
+                    ? 0.92
+                    : 1.0;
             var hits = ranked
-                .Values.OrderByDescending(x => x.Score)
+                .Values.OrderByDescending(x => x.Score * RoleWeight(x.Doc))
                 .DistinctBy(x => (x.Doc.Kind, x.Doc.Id))
                 .Take(Math.Clamp(limit, 1, 24))
-                .Select(x => new MemoryHit(x.Doc, x.Score, x.Similarity, x.Match))
+                .Select(x => new MemoryHit(x.Doc, x.Score * RoleWeight(x.Doc), x.Similarity, x.Match))
                 .ToArray();
             var selected = hits.SelectMany(h =>
                     h.Document.Sources.Take(8).Concat(h.Document.Sources.TakeLast(4))

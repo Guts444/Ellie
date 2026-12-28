@@ -1,10 +1,24 @@
 """Offline owner actions. No model-facing delete or restore tool."""
 
 import argparse
-import os
 import json
+import os
 from pathlib import Path
 import subprocess
+
+ENV_ALLOWLIST = frozenset(
+    {
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HOME",
+        "LANG",
+        "TZ",
+    }
+)
 
 
 def main():
@@ -19,9 +33,9 @@ def main():
     commands.add_parser("status")
     commands.add_parser("retry")
     commands.add_parser("history").add_argument("query", nargs="?", default="")
-    for operation in ("forget", "forget-turn", "restore", "forget-all"):
+    for operation in ("forget", "forget-turn", "restore", "forget-all", "clear-queue"):
         command = commands.add_parser(operation)
-        if operation != "forget-all":
+        if operation not in ("forget-all", "clear-queue"):
             command.add_argument("id", type=int)
         command.add_argument("--confirm", action="store_true", required=True)
     args = parser.parse_args()
@@ -38,8 +52,11 @@ def main():
         "id": getattr(args, "id", 0),
         "query": getattr(args, "query", ""),
     }
+    env = {k: v for k, v in os.environ.items() if k.upper() in ENV_ALLOWLIST}
     run = subprocess.run(
         [str(exe), str(directory)],
+        cwd=exe.parent,
+        env=env,
         input=json.dumps(request) + "\n",
         encoding="utf-8",
         capture_output=True,

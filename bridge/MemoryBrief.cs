@@ -20,22 +20,20 @@ public sealed record MemoryBrief(
     public const string Marker = "Core memory brief";
     public const int MaxCharacters = 6000;
 
-    /// <summary>A chat that already received a brief this recently keeps using that copy.</summary>
-    public static readonly TimeSpan Refresh = TimeSpan.FromHours(12);
     private const int MaxEpisodes = 8,
         EpisodesPerDay = 3,
         FactChars = 280,
         EpisodeChars = 320;
 
-    // Relationship first: it is what a greeting most needs and the old baseline never included it.
+    // Round-robin across fact kinds so no single kind crowds out the brief.
     private static readonly string[] kinds = ["relationship", "profile", "preference", "event"];
-    private const string EpisodePrefix = "Shared interaction, with original speaker attribution: ";
 
     public static MemoryBrief Build(
         ConversationStore store,
         DateTimeOffset now,
         IReadOnlySet<long> currentSession,
-        int budget = MaxCharacters
+        int budget = MaxCharacters,
+        bool userOnlyEpisodes = false
     )
     {
         budget = Math.Min(budget, MaxCharacters);
@@ -100,14 +98,30 @@ public sealed record MemoryBrief(
             var day = Day(e.At, now);
             if (perDay.GetValueOrDefault(day) >= EpisodesPerDay)
                 continue;
-            var text = Clip(e.Text, int.MaxValue);
-            if (text.StartsWith(EpisodePrefix, StringComparison.Ordinal))
-                text = text[EpisodePrefix.Length..];
-            var line = $"- {day} ({Ago(e.At, now)}): {Clip(text, EpisodeChars)}\n";
+            // Build episode text from stored source IDs and original message roles rather than
+            // splitting a flattened summary by line prefixes.
+            var excerpts = store.EpisodeExcerpts(e.Id).Take(7).ToArray();
+            if (excerpts.Length == 0)
+                continue;
+            if (userOnlyEpisodes)
+            {
+                // Keep assistant-authored text out of opening system-prompt briefs.
+                excerpts = excerpts
+                    .Where(x => x.Role.Equals("user", StringComparison.Ordinal))
+                    .ToArray();
+                if (excerpts.Length == 0)
+                    continue;
+            }
+            var raw = string.Join(
+                " ",
+                excerpts.Select(x => $"{x.Role}: {Regex.Replace(x.Quote.Trim(), @"\s+", " ")}")
+            );
+            var text = Clip(raw, EpisodeChars);
+            var line = $"- {day} ({Ago(e.At, now)}): {text}\n";
             if (lately.Length + line.Length > latelyRoom)
                 continue;
             lately.Append(line);
-            episodeSources.AddRange(e.Sources);
+            episodeSources.AddRange(excerpts.Select(x => x.MessageId));
             perDay[day] = perDay.GetValueOrDefault(day) + 1;
             used++;
         }
@@ -127,14 +141,14 @@ public sealed record MemoryBrief(
         return new(result.ToString(), facts.Select(f => f.Id).ToArray(), sources);
     }
 
-    // Greetings, endearments, laughter and how-are-you small talk carry no topic to search for.
+    // Greetings and bare acknowledgements carry no topic to search for.
     // Searching with them only returns earlier copies of the same greeting.
     private static readonly HashSet<string> smallTalkWords = new(
         (
-            "hello hiya howdy sup wassup whats up hows yo gm gn good morning afternoon evening night day today tonight again back there doing going "
-            + "baby babe babes bby bae bubba love lovey luv honey hun hon sweetie sweetheart darling dear cutie beautiful gorgeous handsome princess girl ellie "
-            + "miss missed missing hug hugs kiss kisses mwah lol lmao xd okay ok "
-            + "oi ola olá olar opa salve eae eai bom boa dia tarde noite tudo bem beleza blz td tá ta está esta vai amor bebê bebe querida linda gata gatinha vida mozão saudade saudades beijo beijos"
+            "hello hi hiya howdy hey sup wassup whats up hows yo gm gn good morning afternoon evening night "
+            + "okay ok thanks thx thank bye goodbye lol lmao xd "
+            + "oi ola olá olar opa salve eae eai bom boa dia tarde noite tudo bem beleza blz td tá ta está esta vai "
+            + "obrigado obrigada valeu vlw tchau"
         ).Split(' ', StringSplitOptions.RemoveEmptyEntries),
         StringComparer.OrdinalIgnoreCase
     );

@@ -1,0 +1,320 @@
+{
+  "studio-0": {
+    "input": "4eb8bdaf6fd091dd9977579565e6c14de28a3ef06dae8d62249a768177e96bd6",
+    "proposal": {
+      "facts": [
+        {
+          "key": "favorite_instrument",
+          "kind": "preference",
+          "importance": 0.9,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 1,
+              "quote": "My favorite instrument is the oboe."
+            }
+          ]
+        },
+        {
+          "key": "breakfast_tea_preference",
+          "kind": "preference",
+          "importance": 0.9,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 3,
+              "quote": "I prefer jasmine tea with breakfast."
+            }
+          ]
+        },
+        {
+          "key": "cat_name",
+          "kind": "relationship",
+          "importance": 0.85,
+          "confidence": 0.97,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 5,
+              "quote": "My cat is named Saffron."
+            }
+          ]
+        }
+      ],
+      "episode": []
+    },
+    "usage": {
+      "prompt_tokens": 1079,
+      "completion_tokens": 761,
+      "total_tokens": 1840
+    },
+    "request_ms": 5558
+  },
+  "studio-1": {
+    "input": "30dc1b470df05e575d3582986bf98b80587d285b19b4686a99c3d0b1b13bac70",
+    "proposal": {
+      "facts": [
+        {
+          "key": "favorite_instrument",
+          "kind": "preference",
+          "importance": 0.95,
+          "confidence": 0.99,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 13,
+              "quote": "Correction: my favorite instrument is now the viola."
+            }
+          ]
+        },
+        {
+          "key": "breakfast_tea_preference",
+          "kind": "preference",
+          "importance": 0.9,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 15,
+              "quote": "I switched to rooibos tea with breakfast."
+            }
+          ]
+        },
+        {
+          "key": "postcard_collection",
+          "kind": "preference",
+          "importance": 0.75,
+          "confidence": 0.95,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 17,
+              "quote": "I collect postcards from islands."
+            }
+          ]
+        }
+      ],
+      "episode": []
+    },
+    "usage": {
+      "prompt_tokens": 1168,
+      "completion_tokens": 669,
+      "total_tokens": 1837
+    },
+    "request_ms": 4113
+  },
+  "garden-0": {
+    "input": "b7576655fe1fb0798364e9e33b5fc1d8cc70da2330728ae4551ee8dcff19a475",
+    "proposal": {
+      "facts": [
+        {
+          "key": "favorite_fruit",
+          "kind": "preference",
+          "importance": 0.8,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 1,
+              "quote": "Minha fruta favorita é acerola."
+            }
+          ]
+        },
+        {
+          "key": "study_time_preference",
+          "kind": "preference",
+          "importance": 0.8,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 3,
+              "quote": "Prefiro estudar de madrugada."
+            }
+          ]
+        },
+        {
+          "key": "dog_name",
+          "kind": "profile",
+          "importance": 0.8,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 5,
+              "quote": "Meu cachorro se chama Farofa."
+            }
+          ]
+        }
+      ],
+      "episode": []
+    },
+    "usage": {
+      "prompt_tokens": 1098,
+      "completion_tokens": 727,
+      "total_tokens": 1825
+    },
+    "request_ms": 5093
+  },
+  "garden-1": {
+    "input": "5c7984481d50c2cf6b82226d76c25b8f1252a33cff5f95be2fba17b155747871",
+    "proposal": {
+      "facts": [
+        {
+          "key": "favorite_fruit",
+          "kind": "preference",
+          "importance": 0.9,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 13,
+              "quote": "Correção: agora minha fruta favorita é pitanga."
+            }
+          ]
+        },
+        {
+          "key": "study_time_preference",
+          "kind": "preference",
+          "importance": 0.85,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 15,
+              "quote": "Agora prefiro estudar à tarde."
+            }
+          ]
+        },
+        {
+          "key": "miniature_tram_collection",
+          "kind": "preference",
+          "importance": 0.8,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 17,
+              "quote": "Eu coleciono miniaturas de bondes."
+            }
+          ]
+        }
+      ],
+      "episode": []
+    },
+    "usage": {
+      "prompt_tokens": 1182,
+      "completion_tokens": 357,
+      "total_tokens": 1539
+    },
+    "request_ms": 3188
+  },
+  "station-0": {
+    "input": "cba2e1cbf8b328233104133fdb58b1178dd90700e831d4586f31e448425e8b6e",
+    "proposal": {
+      "facts": [
+        {
+          "key": "favorite_season",
+          "kind": "preference",
+          "importance": 0.9,
+          "confidence": 0.99,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 1,
+              "quote": "My favorite season is autumn."
+            }
+          ]
+        },
+        {
+          "key": "commute_mode",
+          "kind": "profile",
+          "importance": 0.8,
+          "confidence": 0.99,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 3,
+              "quote": "I commute by tram."
+            }
+          ]
+        },
+        {
+          "key": "licorice_preference",
+          "kind": "preference",
+          "importance": 0.9,
+          "confidence": 0.99,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 5,
+              "quote": "I dislike licorice."
+            }
+          ]
+        }
+      ],
+      "episode": []
+    },
+    "usage": {
+      "prompt_tokens": 1064,
+      "completion_tokens": 373,
+      "total_tokens": 1437
+    },
+    "request_ms": 3090
+  },
+  "station-1": {
+    "input": "4bf71738d51637c6b8b2122242a3132f2de87104798bf39a2963f525388a7d64",
+    "proposal": {
+      "facts": [
+        {
+          "key": "favorite_season",
+          "kind": "preference",
+          "importance": 0.9,
+          "confidence": 0.98,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 13,
+              "quote": "Mudei de ideia, minha estação favorita agora é o inverno."
+            }
+          ]
+        },
+        {
+          "key": "commute_mode",
+          "kind": "profile",
+          "importance": 0.85,
+          "confidence": 0.96,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 15,
+              "quote": "Agora vou ao trabalho de bicicleta."
+            }
+          ]
+        },
+        {
+          "key": "reading_language_preference",
+          "kind": "preference",
+          "importance": 0.8,
+          "confidence": 0.95,
+          "ttlDays": 0,
+          "sources": [
+            {
+              "messageId": 17,
+              "quote": "Prefiro ler livros em espanhol."
+            }
+          ]
+        }
+      ],
+      "episode": []
+    },
+    "usage": {
+      "prompt_tokens": 1171,
+      "completion_tokens": 755,
+      "total_tokens": 1926
+    },
+    "request_ms": 4395
+  }
+}

@@ -154,9 +154,6 @@ public static class TemporalMemory
         }
         return result;
     }
-
-    public const string Instructions =
-        "Time grounding: current time is supplied by the app. Source timestamps are when something was SAID, not necessarily when it happened. Resolve yesterday/tomorrow relative to that source message's local date. ElapsedSeconds/ElapsedDays are computed by the app; do not guess elapsed time. Event dates mentioned in text override neither source dates nor current corrections. A remembered plan or suggestion is not a completed action. Interaction episodes describe what user/assistant said or did in conversation, not evidence of enduring traits, feelings, or real-world actions. If the event date or evidence is uncertain, say so.";
 }
 
 public sealed record UserInteraction(long Id, long At);

@@ -20,22 +20,37 @@ async Task<object> Search(Request request, bool manual)
         : store.PreviousUserInteraction(long.MaxValue, now.ToUnixTimeMilliseconds());
     var brief =
         !manual && request.Brief
-            ? MemoryBrief.Build(store, now, store.SessionSources(request.Session), 3600)
+            ? MemoryBrief.Build(
+                store,
+                now,
+                store.SessionSources(request.Session),
+                3600,
+                userOnlyEpisodes: request.Opening
+            )
             : MemoryBrief.Empty;
     var text = new StringBuilder();
     var sources = brief.SourceIds.ToHashSet();
     if (previous != null)
     {
-        text.AppendLine(
-            $"Last eligible user contact: {TemporalMemory.Stamp(previous.At)}. "
-                + $"Elapsed seconds: {(now.ToUnixTimeMilliseconds() - previous.At) / 1000}. Topic unknown."
-        );
+        if (request.Opening)
+        {
+            // Keep opening system-prompt text cache-stable (no per-second elapsed counter).
+            text.AppendLine($"Last eligible user contact: {TemporalMemory.Stamp(previous.At)}.");
+        }
+        else
+        {
+            text.AppendLine(
+                $"Last eligible user contact: {TemporalMemory.Stamp(previous.At)}. "
+                    + $"Elapsed seconds: {(now.ToUnixTimeMilliseconds() - previous.At) / 1000}. Topic unknown."
+            );
+        }
         sources.Add(previous.Id);
     }
     if (brief.Text.Length > 0)
         text.AppendLine(brief.Text);
     var mode = "";
-    if (manual || !MemoryBrief.IsSmallTalk(request.Query))
+    var recalledCount = brief.FactIds.Count + (brief.SourceIds.Count > 0 ? 1 : 0);
+    if (manual || (!request.Opening && !MemoryBrief.IsSmallTalk(request.Query)))
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         RecallSelection selected;
@@ -49,7 +64,10 @@ async Task<object> Search(Request request, bool manual)
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
-            selected = await new HybridMemory(store).RetrieveAsync(request.Query, 6);
+            selected = await new HybridMemory(store).RetrieveAsync(
+                request.Query,
+                manual ? 12 : 6
+            );
         }
         mode = selected.Mode;
         selected = selected with
@@ -67,6 +85,7 @@ async Task<object> Search(Request request, bool manual)
         {
             text.Append(selected.Render(manual ? 10000 : 5500));
             sources.UnionWith(selected.SourceIds);
+            recalledCount += selected.Hits.Count + selected.CurrentFacts.Count;
         }
     }
     if (revision != store.Revision || generation != store.Generation)
@@ -76,8 +95,10 @@ async Task<object> Search(Request request, bool manual)
         text = text.ToString(),
         sources,
         generation,
+        revision,
         mode,
         brief = brief.Text.Length > 0,
+        recalled = recalledCount,
     };
 }
 
@@ -85,6 +106,8 @@ async Task<object> Handle(Request r)
 {
     switch (r.Op)
     {
+        case "meta":
+            return new { generation = store.Generation, revision = store.Revision };
         case "capture":
             return store.Capture(
                 r.Session,
@@ -93,7 +116,8 @@ async Task<object> Handle(Request r)
                 r.Notes ?? [],
                 r.Sources ?? [],
                 r.Generation,
-                r.Curate
+                r.Curate,
+                r.Route
             );
         case "activity":
             store.Activity(r.Token, r.Active);
@@ -101,8 +125,10 @@ async Task<object> Handle(Request r)
         case "retry":
             store.Retry();
             break;
+        case "clear-queue":
+            return store.ClearQueue();
         case "claim":
-            return store.Claim();
+            return store.Claim(r.Route, r.ShareExistingFacts);
         case "status":
             return store.QueueStatus();
         case "release":
@@ -112,14 +138,15 @@ async Task<object> Handle(Request r)
             return store.Apply(
                 r.Token,
                 r.Facts ?? throw new ArgumentException(),
-                r.Episode ?? throw new ArgumentException()
+                r.Episode ?? throw new ArgumentException(),
+                r.Route
             );
         case "prefetch":
             return await Search(r, false);
         case "search":
             return await Search(r, true);
         case "index":
-            return new { pending = await recall.IndexPendingAsync() };
+            return new { pending = await recall.IndexPendingAsync(r.Max > 0 ? r.Max : 64) };
         case "history":
             return store.SearchHistory(r.Query, 30);
         case "forget-turn":
@@ -171,11 +198,15 @@ record Request(
     string Assistant = "",
     string Query = "",
     bool Brief = false,
+    bool Opening = false,
     Note[]? Notes = null,
     long[]? Sources = null,
     long? Generation = null,
     long Id = 0,
     bool Curate = false,
+    string Route = "",
+    bool ShareExistingFacts = false,
+    int Max = 0,
     string Token = "",
     bool Active = false,
     bool Failed = false,

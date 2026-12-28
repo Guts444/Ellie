@@ -8,9 +8,15 @@ import sys
 import tempfile
 import time
 
-if "OPENCODE_GO_API_KEY" not in os.environ or sys.argv[1:] != ["--live"]:
+if (
+    not (
+        os.environ.get("ELLIE_OPENCODE_GO_API_KEY")
+        or os.environ.get("OPENCODE_GO_API_KEY")
+    )
+    or sys.argv[1:] != ["--live"]
+):
     raise SystemExit(
-        "Requires --live and OPENCODE_GO_API_KEY. Sends synthetic fixtures to OpenCode Go."
+        "Requires --live and ELLIE_OPENCODE_GO_API_KEY or OPENCODE_GO_API_KEY. Sends synthetic fixtures to OpenCode Go."
     )
 
 sandbox = tempfile.TemporaryDirectory(prefix="ellie-live-", ignore_cleanup_errors=True)

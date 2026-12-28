@@ -21,3 +21,4 @@ plugin-data/
 *.pem
 *.key
 *.pfx
+benchmarks/results/*/explore.html

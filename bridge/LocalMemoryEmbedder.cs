@@ -22,7 +22,11 @@ public sealed class LocalMemoryEmbedder : IMemoryEmbedder, IDisposable
         {
             try
             {
-                return await shared.Value.EmbedAsync(text, query, ct);
+                ct.ThrowIfCancellationRequested();
+                // Run lazy hash verification and ONNX session construction off the calling
+                // thread so the recall CancellationToken can cancel cold starts.
+                var instance = await Task.Run(() => shared.Value, ct).WaitAsync(ct);
+                return await instance.EmbedAsync(text, query, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

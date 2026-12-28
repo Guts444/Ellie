@@ -24,7 +24,8 @@ public sealed partial class ConversationStore
                 human INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                 reply INTEGER REFERENCES messages(id) ON DELETE SET NULL,
                 retry INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0,
-                lease TEXT, expires INTEGER, revision INTEGER);
+                lease TEXT, expires INTEGER, revision INTEGER,
+                route TEXT NOT NULL DEFAULT '');
             """
         );
 
@@ -46,6 +47,17 @@ public sealed partial class ConversationStore
     {
         using var db = Open();
         Execute(db, "UPDATE queue SET attempts=0,retry=0 WHERE lease IS NULL");
+    }
+
+    public object ClearQueue()
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction();
+        var cleared = Scalar(db, "SELECT COUNT(*) FROM queue");
+        Execute(db, "DELETE FROM queue");
+        BumpRevision(db);
+        tx.Commit();
+        return new { ok = true, cleared };
     }
 
     public object QueueStatus()
@@ -72,40 +84,56 @@ public sealed partial class ConversationStore
             token
         );
 
-    public object Claim()
+    public object Claim(string route = "", bool shareExistingFacts = false)
     {
         Maintain();
         using var db = Open();
         using var tx = db.BeginTransaction();
         var now = Now;
+        var targetRoute = route ?? "";
         if (
             Scalar(db, "SELECT COUNT(*) FROM active_turns WHERE expires>$0", now) > 0
             || Scalar(db, "SELECT COUNT(*) FROM queue WHERE expires>$0", now) > 0
         )
             return new { busy = true };
         var token = Guid.NewGuid().ToString("N");
+        // Only claim queue items stamped for the current trust-boundary route.
         Execute(
             db,
             """
             UPDATE queue SET lease=$0,expires=$1,revision=(SELECT value FROM meta WHERE key='revision')
             WHERE human IN (
-                SELECT human FROM queue JOIN messages m ON m.id=human WHERE attempts<4 AND retry<=$2
+                SELECT human FROM queue JOIN messages m ON m.id=human
+                WHERE attempts<4 AND retry<=$2 AND route=$3
                 AND m.session=(SELECT s.session FROM queue q JOIN messages s ON s.id=q.human
-                    WHERE q.attempts<4 AND q.retry<=$2 ORDER BY q.human LIMIT 1)
+                    WHERE q.attempts<4 AND q.retry<=$2 AND q.route=$3 ORDER BY q.human LIMIT 1)
                 ORDER BY human LIMIT 8)
             """,
             token,
             now + 120000,
-            now
+            now,
+            targetRoute
         );
         var messages = LeasedMessages(db, token);
         if (messages.Count == 0)
-            return new { next = Scalar(db, "SELECT COALESCE(MIN(retry),0) FROM queue") };
-        var facts = Read(
-            db,
-            "SELECT * FROM facts WHERE state='active' ORDER BY at DESC,id DESC LIMIT 100",
-            Memory
-        );
+        {
+            var next = Scalar(
+                db,
+                "SELECT COALESCE(MIN(retry),0) FROM queue WHERE route=$0 AND attempts<4 AND retry>$1",
+                targetRoute,
+                now
+            );
+            return new { next };
+        }
+        // When using a remote curator, do not send pre-existing local-only facts unless opted in.
+        var factsSql =
+            targetRoute == "opencode-go" && !shareExistingFacts
+                ? "SELECT * FROM facts WHERE state='active' AND route='opencode-go' ORDER BY at DESC,id DESC LIMIT 100"
+                : "SELECT * FROM facts WHERE state='active' AND (route='' OR route=$0) ORDER BY at DESC,id DESC LIMIT 100";
+        var facts =
+            targetRoute == "opencode-go" && !shareExistingFacts
+                ? Read(db, factsSql, Memory)
+                : Read(db, factsSql, Memory, targetRoute);
         tx.Commit();
         return new
         {
@@ -143,28 +171,50 @@ public sealed partial class ConversationStore
         );
     }
 
-    public object Apply(string token, Proposal[] facts, Evidence[] episode)
+    public object Apply(string token, Proposal[] facts, Evidence[] episode, string route = "")
     {
         using var db = Open();
         using var tx = db.BeginTransaction();
+        var now = Now;
         var revision = Scalar(db, "SELECT value FROM meta WHERE key='revision'");
         var messages = LeasedMessages(db, token);
-        if (
-            messages.Count == 0
-            || Scalar(
-                db,
-                "SELECT COUNT(*) FROM queue WHERE lease=$0 AND (revision!=$1 OR expires<=$2)",
-                token,
-                revision,
-                Now
-            ) != 0
-        )
+        if (messages.Count == 0)
         {
             Execute(db, "UPDATE queue SET lease=NULL,expires=NULL WHERE lease=$0", token);
             tx.Commit();
-            return new { stale = true };
+            return new { stale = true, expired = false };
+        }
+        var expired =
+            Scalar(db, "SELECT COUNT(*) FROM queue WHERE lease=$0 AND expires<=$1", token, now)
+            != 0;
+        var revisionChanged =
+            Scalar(db, "SELECT COUNT(*) FROM queue WHERE lease=$0 AND revision!=$1", token, revision)
+            != 0;
+        if (expired)
+        {
+            // Lease expiry must count as a failed attempt with exponential backoff so a
+            // consistently slow batch cannot spin in a 1-second infinite retry loop.
+            Execute(
+                db,
+                """
+                UPDATE queue SET lease=NULL,expires=NULL,
+                retry=$0+min(3600000,30000*(1 << min(attempts,7))),
+                attempts=attempts+1 WHERE lease=$1
+                """,
+                now,
+                token
+            );
+            tx.Commit();
+            return new { stale = true, expired = true };
+        }
+        if (revisionChanged)
+        {
+            Execute(db, "UPDATE queue SET lease=NULL,expires=NULL WHERE lease=$0", token);
+            tx.Commit();
+            return new { stale = true, expired = false };
         }
 
+        var batchRoute = route ?? "";
         bool Matches(Evidence source, bool userOnly) =>
             source is { Quote.Length: >= 3 and <= 300 }
             && !MemorySignal.Noise(source.Quote)
@@ -174,6 +224,7 @@ public sealed partial class ConversationStore
                 && MemorySignal
                     .Excerpts(m.Content, 2000)
                     .Any(part => part.Contains(source.Quote, StringComparison.Ordinal))
+                && ValidQuote(m.Content, source.Quote, checkNegation: userOnly)
             );
 
         int accepted = 0;
@@ -181,7 +232,7 @@ public sealed partial class ConversationStore
         foreach (var fact in facts.Take(12))
         {
             if (
-                fact is not { Sources.Length: >= 1 and <= 6 }
+                fact is not { Sources.Length: >= 1 and <= 2 }
                 || fact.Key == null
                 || !Regex.IsMatch(fact.Key, @"\A[a-z0-9_-]{1,80}\z")
                 || !fact.Sources.All(s => Matches(s, true))
@@ -213,7 +264,8 @@ public sealed partial class ConversationStore
                         fact.TtlDays,
                         fact.Sources
                     ),
-                    messages
+                    messages,
+                    batchRoute
                 )
             )
                 accepted++;
@@ -225,7 +277,8 @@ public sealed partial class ConversationStore
                 db,
                 new(messages[0].SessionId, revision, messages),
                 "interaction",
-                episode
+                episode,
+                manualNote: false
             );
         Execute(db, "DELETE FROM queue WHERE lease=$0", token);
         if (accepted > 0 || moment)

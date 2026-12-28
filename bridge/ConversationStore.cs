@@ -35,7 +35,8 @@ public sealed partial class ConversationStore
                 source INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,PRIMARY KEY(message,source));
             CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY AUTOINCREMENT,key TEXT NOT NULL,text TEXT NOT NULL,
                 kind TEXT NOT NULL,state TEXT NOT NULL,importance REAL NOT NULL,at INTEGER NOT NULL,until_at INTEGER NOT NULL,
-                through_id INTEGER NOT NULL,replaces INTEGER REFERENCES facts(id) ON DELETE SET NULL,reason TEXT NOT NULL DEFAULT '');
+                through_id INTEGER NOT NULL,replaces INTEGER REFERENCES facts(id) ON DELETE SET NULL,reason TEXT NOT NULL DEFAULT '',
+                route TEXT NOT NULL DEFAULT '');
             CREATE UNIQUE INDEX IF NOT EXISTS facts_current_key ON facts(key) WHERE state='active';
             CREATE TABLE IF NOT EXISTS sources(fact INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
                 message INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,quote TEXT NOT NULL,PRIMARY KEY(fact,message));
@@ -56,8 +57,10 @@ public sealed partial class ConversationStore
             """
         );
 
+        EnsureColumn(db, "facts", "route", "TEXT NOT NULL DEFAULT ''");
         InitializeRecall(db);
         InitializeQueue(db);
+        EnsureColumn(db, "queue", "route", "TEXT NOT NULL DEFAULT ''");
         Execute(
             db,
             """
@@ -70,11 +73,22 @@ public sealed partial class ConversationStore
         );
     }
 
+    private static void EnsureColumn(SqliteConnection db, string table, string column, string definition)
+    {
+        var exists = Read(
+            db,
+            $"PRAGMA table_info({table})",
+            r => r.GetString(1)
+        ).Any(c => c.Equals(column, StringComparison.OrdinalIgnoreCase));
+        if (!exists)
+            Execute(db, $"ALTER TABLE {table} ADD COLUMN {column} {definition}");
+    }
+
     private SqliteConnection Open()
     {
         var db = new SqliteConnection(connectionString);
         db.Open();
-        Execute(db, "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA busy_timeout=10000;");
+        Execute(db, "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;");
         return db;
     }
 
@@ -219,10 +233,58 @@ public sealed partial class ConversationStore
         );
     }
 
+    private static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+
+    private static readonly Regex NegationPrefix = new(
+        @"(?i)(?:^|\b)(?:not|never|no\s+longer|without|don't|dont|doesn't|doesnt|didn't|didnt|isn't|isnt|aren't|arent|wasn't|wasnt|weren't|werent|won't|wont|can't|cant|cannot|n[aã]o|nunca|jamais|sem)\b",
+        RegexOptions.CultureInvariant
+    );
+
+    internal static bool ValidQuote(string content, string quote, bool checkNegation)
+    {
+        if (string.IsNullOrWhiteSpace(quote))
+            return false;
+        var normContent = content.Replace('’', '\'');
+        var normQuote = quote.Replace('’', '\'');
+        var startsWord = IsWordChar(normQuote[0]);
+        var endsWord = IsWordChar(normQuote[^1]);
+        var searchAt = 0;
+        while (searchAt <= normContent.Length - normQuote.Length)
+        {
+            var idx = normContent.IndexOf(normQuote, searchAt, StringComparison.Ordinal);
+            if (idx < 0)
+                return false;
+            var leftOk = !startsWord || idx == 0 || !IsWordChar(normContent[idx - 1]);
+            var end = idx + normQuote.Length;
+            var rightOk = !endsWord || end == normContent.Length || !IsWordChar(normContent[end]);
+            if (leftOk && rightOk)
+            {
+                if (!checkNegation)
+                    return true;
+                // Walk back to the start of the current sentence/clause (up to 40 chars).
+                var clauseStart = Math.Max(0, idx - 40);
+                for (var p = idx - 1; p >= clauseStart; p--)
+                {
+                    if (normContent[p] is '.' or '!' or '?' or ';' or '\n')
+                    {
+                        clauseStart = p + 1;
+                        break;
+                    }
+                }
+                var prefix = normContent[clauseStart..idx];
+                if (!NegationPrefix.IsMatch(prefix))
+                    return true;
+            }
+            searchAt = idx + 1;
+        }
+        return false;
+    }
+
     private static bool SaveFact(
         SqliteConnection db,
         FactCandidate candidate,
-        IReadOnlyList<StoredMessage> evidence
+        IReadOnlyList<StoredMessage> evidence,
+        string route = ""
     )
     {
         if (
@@ -255,22 +317,19 @@ public sealed partial class ConversationStore
                 message == null
                 || source.Quote.Trim().Length < 3
                 || !message.Content.Contains(source.Quote, StringComparison.Ordinal)
+                || !ValidQuote(message.Content, source.Quote, checkNegation: true)
             )
                 return false;
             // Do not promote a message explicitly excluded from memory. This is a guard;
             // attribution and entailment additionally remain the extractor's responsibility.
             if (ExcludesMemory(message.Content))
                 return false;
-            if (
-                Regex.IsMatch(
-                    candidate.Text,
-                    @"(?i)\b(api[_ -]?key|password|senha|access[_ -]?token|private[_ -]?key|bearer\s+[a-z0-9._-]+)\b"
-                )
-            )
+            if (MemorySignal.Secret(candidate.Text))
                 return false;
             sources.Add((message, source.Quote));
         }
         var through = sources.Max(s => s.Message.Id);
+        var oldest = sources.Min(s => s.Message.Id);
         var at = sources.Max(s => s.Message.At);
         var ttl = Math.Clamp(candidate.TtlDays, 0, 3650);
         var until = ttl > 0 ? at + ttl * 86400000L : 0;
@@ -283,9 +342,11 @@ public sealed partial class ConversationStore
                 key
             )
             .FirstOrDefault();
-        // Compare against the newest evidence ever seen for this key, not the restored row:
-        // a backlog window older than the superseded revision must not override a restore.
-        if (Scalar(db, "SELECT COALESCE(MAX(through_id),0) FROM facts WHERE key=$0", key) > through)
+        // Compare against the newest evidence ever seen for this key using the oldest cited
+        // source too: a multi-source batch must not combine an older superseded turn with a
+        // newer turn to override a correction or restored revision.
+        var maxSeen = Scalar(db, "SELECT COALESCE(MAX(through_id),0) FROM facts WHERE key=$0", key);
+        if (maxSeen > through || maxSeen > oldest)
             return false;
         if (
             previous is { State: "active" }
@@ -319,7 +380,7 @@ public sealed partial class ConversationStore
             );
         Execute(
             db,
-            "INSERT INTO facts(key,text,kind,state,importance,at,until_at,through_id,replaces,reason) VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            "INSERT INTO facts(key,text,kind,state,importance,at,until_at,through_id,replaces,reason,route) VALUES($0,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
             key,
             candidate.Text,
             candidate.Kind,
@@ -329,7 +390,8 @@ public sealed partial class ConversationStore
             until,
             through,
             previous?.Id,
-            until > 0 && until <= Now ? "expired" : ""
+            until > 0 && until <= Now ? "expired" : "",
+            route ?? ""
         );
         var id = Scalar(db, "SELECT last_insert_rowid()");
         foreach (var source in sources)
@@ -353,10 +415,11 @@ public sealed partial class ConversationStore
 
     private static bool ExcludesMemory(string content)
     {
-        var remaining = FirstPersonForgettingStatement.Replace(content, " ");
+        var normalized = content.Replace('’', '\'');
+        var remaining = FirstPersonForgettingStatement.Replace(normalized, " ");
         return Regex.IsMatch(
             remaining,
-            @"(?i)\b(do not|don't|dont)\s+(remember|save|store|retain|memorize|record|log)\b|n[aã]o\s+(lembre|guarde|salve|memorize|registre)|\boff the record\b"
+            @"(?i)\b(?:(?:do not|don't|dont)\s+(?:ever\s+)?|never\s+)(remember|save|store|retain|memorize|record|log)\b|n[aã]o\s+(lembre|lembrar|guarde|guardar|salve|salvar|memorize|memorizar|registre|registrar|armazene|armazenar)\b|\boff the record\b"
         );
     }
 
@@ -510,6 +573,8 @@ public sealed record Fact(
 
 public sealed record Evidence(long MessageId, string Quote);
 
+public sealed record EpisodeExcerpt(long MessageId, string Role, string Quote);
+
 public sealed record FactCandidate(
     string Key,
     string Text,
@@ -538,18 +603,30 @@ public static class MemorySignal
         return [prose[..head], prose[^(maximum - head)..]];
     }
 
-    public static bool Noise(string text) =>
+    public static string StripFences(string text)
+    {
+        // Strip closed or unclosed fenced code blocks (backticks or tildes).
+        var stripped = Regex.Replace(text, @"(?s)```.*?```|~~~.*?~~~", "");
+        stripped = Regex.Replace(stripped, @"(?s)(?:```|~~~).*$", "");
+        return stripped;
+    }
+
+    public static bool Secret(string text) =>
         Regex.IsMatch(
             text,
-            @"(?im)Traceback \(most recent call last\)|File ""[^""]+"", line \d+|^\s*at \S+\([^\n]*\)|error CS\d+|\b(api[_ -]?key|password|senha|access[_ -]?token|private[_ -]?key|bearer\s+[a-z0-9._-]+)\b|\bsk-[a-zA-Z0-9]{16,}"
+            @"(?i)\b(api[_ -]?key|password|senha|access[_ -]?token|private[_ -]?key|bearer\s+[a-z0-9._-]+)\b|\bsk-[a-zA-Z0-9]{16,}"
         );
 
+    public static bool Diagnostic(string text) =>
+        Regex.IsMatch(
+            text,
+            @"(?im)Traceback \(most recent call last\)|File ""[^""]+"", line \d+|^\s*at \S+\([^\n]*\)|error CS\d+"
+        );
+
+    public static bool Noise(string text) => Secret(text) || Diagnostic(text);
+
     public static string Prose(string text) =>
-        string.Join(
-                '\n',
-                Regex.Replace(text, @"(?s)```.*?```", "").Split('\n').Where(l => !Noise(l))
-            )
-            .Trim();
+        string.Join('\n', StripFences(text).Split('\n').Where(l => !Noise(l))).Trim();
 }
 
 public sealed partial class ConversationStore
@@ -558,7 +635,8 @@ public sealed partial class ConversationStore
         SqliteConnection db,
         CurationWindow window,
         string text,
-        IReadOnlyList<Evidence> sources
+        IReadOnlyList<Evidence> sources,
+        bool manualNote = false
     )
     {
         if (
@@ -568,42 +646,59 @@ public sealed partial class ConversationStore
             || sources.Count is < 1 or > 12
         )
             return false;
-        foreach (var e in sources)
+        int userChars = 0,
+            assistantCount = 0;
+        var kept = sources.Take(7).ToArray();
+        foreach (var e in kept)
+        {
+            var match = window.Messages.FirstOrDefault(m =>
+                m.Id == e.MessageId
+                && !ExcludesMemory(m.Content)
+                && m.Content.Contains(e.Quote, StringComparison.Ordinal)
+                && ValidQuote(m.Content, e.Quote, checkNegation: false)
+            );
             if (
-                e.Quote.Length is < 3 or > 300
-                || !window.Messages.Any(m =>
-                    m.Id == e.MessageId
-                    && !ExcludesMemory(m.Content)
-                    && m.Content.Contains(e.Quote, StringComparison.Ordinal)
-                )
+                e.Quote.Trim().Length < 3
+                || e.Quote.Length > 300
+                || match == null
                 || MemorySignal.Noise(e.Quote)
             )
                 return false;
-        if (!sources.Any(e => window.Messages.Any(m => m.Id == e.MessageId && m.Role == "user")))
+            if (match.Role == "user")
+                userChars += e.Quote.Trim().Length;
+            else
+            {
+                assistantCount++;
+                if (!manualNote && (assistantCount > 2 || e.Quote.Length > 160))
+                    return false;
+            }
+        }
+        if (userChars == 0 || (!manualNote && userChars < 10))
             return false;
-        // The model selects the meaningful interaction, but cannot add unsupported context
-        // (such as technical progress or inferred feelings) to this personal-memory view.
+        // Persist only verbatim speaker-attributed excerpts from the conversation window.
+        // Flatten internal newlines in the derived summary so an assistant quote cannot
+        // forge a new speaker-prefixed line; exact quotes stay in personal_episode_sources.
         var literal =
             "Shared interaction, with original speaker attribution:\n"
             + string.Join(
                 "\n",
-                sources
-                    .Take(7)
-                    .Select(e =>
-                        window.Messages.Single(m => m.Id == e.MessageId).Role + ": " + e.Quote
-                    )
+                kept.Select(e =>
+                    window.Messages.Single(m => m.Id == e.MessageId).Role
+                    + ": "
+                    + Regex.Replace(e.Quote, @"\r?\n+", " ")
+                )
             );
         Execute(
             db,
             "INSERT INTO episodes(session,first_id,last_id,summary,at) VALUES($0,$1,$2,$3,$4)",
             window.SessionId,
-            sources.Min(s => s.MessageId),
-            sources.Max(s => s.MessageId),
+            kept.Min(s => s.MessageId),
+            kept.Max(s => s.MessageId),
             literal,
             Now
         );
         var id = Scalar(db, "SELECT last_insert_rowid()");
-        foreach (var e in sources)
+        foreach (var e in kept)
             Execute(
                 db,
                 "INSERT INTO personal_episode_sources VALUES($0,$1,$2)",
@@ -612,5 +707,22 @@ public sealed partial class ConversationStore
                 e.Quote
             );
         return true;
+    }
+
+    public IReadOnlyList<EpisodeExcerpt> EpisodeExcerpts(long episodeId)
+    {
+        using var db = Open();
+        return Read(
+            db,
+            """
+            SELECT s.message, m.role, s.quote
+            FROM personal_episode_sources s
+            JOIN messages m ON m.id=s.message
+            WHERE s.episode=$0 AND m.memory_allowed=1 AND m.status='complete'
+            ORDER BY s.rowid
+            """,
+            r => new EpisodeExcerpt(r.GetInt64(0), r.GetString(1), r.GetString(2)),
+            episodeId
+        );
     }
 }

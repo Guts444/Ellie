@@ -15,6 +15,25 @@ EXE = (
     / ("EllieBridge.exe" if os.name == "nt" else "EllieBridge")
 )
 
+ENV_ALLOWLIST = frozenset(
+    {
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HOME",
+        "LANG",
+        "TZ",
+    }
+)
+
+
+def clean_env():
+    """Minimal child environment: no provider credentials, dotnet hooks, or model overrides."""
+    return {k: v for k, v in os.environ.items() if k.upper() in ENV_ALLOWLIST}
+
 
 def read_responses(stream, replies):
     try:
@@ -33,27 +52,10 @@ class Engine:
 
     def _start(self):
         self.directory.mkdir(parents=True, exist_ok=True)
-        # No provider credentials, dotnet startup hooks or model path overrides.
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k.upper()
-            in {
-                "SYSTEMROOT",
-                "WINDIR",
-                "TEMP",
-                "TMP",
-                "LOCALAPPDATA",
-                "USERPROFILE",
-                "HOME",
-                "LANG",
-                "TZ",
-            }
-        }
         self.process = subprocess.Popen(
             [str(EXE), str(self.directory)],
             cwd=EXE.parent,
-            env=env,
+            env=clean_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stderr=subprocess.DEVNULL,
             stdin=subprocess.PIPE,

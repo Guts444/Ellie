@@ -7,9 +7,11 @@ public sealed partial class ConversationStore
     public static bool SkipTurn(string user, string assistant) =>
         string.IsNullOrWhiteSpace(user)
         || string.IsNullOrWhiteSpace(assistant)
-        || ExcludesMemory(user.Replace('’', '\''))
-        || MemorySignal.Noise(user)
-        || MemorySignal.Noise(assistant);
+        || ExcludesMemory(user)
+        || MemorySignal.Secret(user)
+        || MemorySignal.Secret(assistant)
+        || MemorySignal.Diagnostic(MemorySignal.StripFences(user))
+        || MemorySignal.Diagnostic(MemorySignal.StripFences(assistant));
 
     public HashSet<long> SessionSources(string session)
     {
@@ -52,19 +54,24 @@ public sealed partial class ConversationStore
         Note[] notes,
         long[] dependencies,
         long? generation,
-        bool curate
+        bool curate,
+        string route = ""
     )
     {
-        if (SkipTurn(user, assistant))
-            return new { stored = false };
+        if (generation == null)
+            return new { stored = false, reason = "missing_generation" };
         using var db = Open();
         using var tx = db.BeginTransaction();
-        if (
-            generation != null
-            && Scalar(db, "SELECT value FROM meta WHERE key='generation'") != generation
-        )
-            return new { stored = false };
+        if (Scalar(db, "SELECT value FROM meta WHERE key='generation'") != generation.Value)
+            return new { stored = false, reason = "generation_mismatch" };
+        if (SkipTurn(user, assistant))
+            return new { stored = false, reason = "skipped" };
         var at = Now;
+        var previousReply = Scalar(
+            db,
+            "SELECT COALESCE(MAX(id),0) FROM messages WHERE session=$0 AND role='assistant'",
+            session
+        );
         // Keep titles content-free even after a fact and its original have been forgotten.
         Execute(
             db,
@@ -99,7 +106,13 @@ public sealed partial class ConversationStore
         }
         var human = Append("user", user);
         var reply = Append("assistant", assistant);
-        foreach (var source in dependencies.Append(human.Id).Distinct())
+        // Chain each reply to its own user turn, all supplied recall dependencies, AND the
+        // immediately preceding assistant reply in the same session so multi-turn follow-ups
+        // referencing earlier recalled context cannot survive erasure of that recalled source.
+        var allSources = dependencies.Append(human.Id);
+        if (previousReply > 0)
+            allSources = allSources.Append(previousReply);
+        foreach (var source in allSources.Distinct())
             Execute(
                 db,
                 "INSERT OR IGNORE INTO message_dependencies SELECT $0,id FROM messages WHERE id=$1",
@@ -108,6 +121,7 @@ public sealed partial class ConversationStore
             );
 
         int saved = 0;
+        var noteRoute = route ?? "";
         foreach (var note in notes.Take(8))
         {
             if (
@@ -124,20 +138,32 @@ public sealed partial class ConversationStore
                         db,
                         new(session, revision, [human, reply]),
                         note.Quote,
-                        [evidence]
+                        [evidence],
+                        manualNote: true
                     )
                 )
                     saved++;
             }
             else if (
-                SaveFact(db, new(note.Key, note.Quote, note.Kind, 1, 1, 0, [evidence]), [human])
+                SaveFact(
+                    db,
+                    new(note.Key, note.Quote, note.Kind, 0.95, 1, 0, [evidence]),
+                    [human],
+                    noteRoute
+                )
             )
                 saved++;
         }
         if (saved > 0)
             BumpRevision(db);
         if (curate && !MemoryBrief.IsSmallTalk(user))
-            Execute(db, "INSERT INTO queue(human,reply) VALUES($0,$1)", human.Id, reply.Id);
+            Execute(
+                db,
+                "INSERT INTO queue(human,reply,route) VALUES($0,$1,$2)",
+                human.Id,
+                reply.Id,
+                noteRoute
+            );
         tx.Commit();
         return new { stored = true, saved };
     }
