@@ -75,6 +75,8 @@ def _scrub_and_isolate_env(home: Path, appdata: Path | None = None) -> None:
         if any(marker in key for marker in _SENSITIVE_ENV_MARKERS):
             os.environ.pop(key, None)
     os.environ["HERMES_HOME"] = str(home)
+    # Use the test interpreter's dependencies instead of provisioning each temporary home.
+    os.environ["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
     os.environ["HERMES_DATA_DIR_SUFFIX"] = "_ellie_test_isolated"
     if appdata is not None:
         os.environ["LOCALAPPDATA"] = str(appdata)

@@ -693,6 +693,69 @@ class WizardTests(unittest.TestCase):
                     )
                 worker.close()
 
+    def test_prior_idle_callback_preserves_next_turn_context(self):
+        import contextvars
+        import threading
+
+        self.assertIn("Saved", self.run_setup("keyword", "main"))
+        cfg = curator.settings(self.directory)
+        cfg["idle_seconds"] = 1
+        self.path.write_text(json.dumps(cfg), encoding="utf-8")
+        tag = contextvars.ContextVar("turn", default="unbound")
+        seen = []
+        parked = threading.Event()
+        resume = threading.Event()
+        drained = threading.Event()
+
+        def complete(messages, **kwargs):
+            seen.append(tag.get())
+            return json.dumps({"facts": [], "episode": []})
+
+        self.ctx.services.llm.complete.side_effect = complete
+        host = wizard.HostCurator(self.ctx.services, cfg, wizard.TASK_NAME)
+        self.addCleanup(host.close)
+        self.addCleanup(resume.set)
+        release = host._release_call_context
+
+        def delayed_release():
+            if not parked.is_set():
+                parked.set()
+                resume.wait(8)
+                release()
+            else:
+                release()
+                drained.set()
+
+        with patch.object(host, "_release_call_context", delayed_release):
+            for session in ("first", "second"):
+                with Engine(self.home) as eng:
+                    eng.call(
+                        "capture",
+                        session=session,
+                        user="I like woodworking.",
+                        assistant="OK",
+                        notes=[],
+                        sources=[],
+                        generation=0,
+                        curate=True,
+                        route=curator.route_id(cfg),
+                    )
+                token = tag.set(session)
+                try:
+                    host.notify()
+                finally:
+                    tag.reset(token)
+                if session == "first":
+                    self.assertTrue(parked.wait(6))
+                else:
+                    resume.set()
+            self.assertTrue(drained.wait(6))
+        self.assertEqual(seen, ["first", "second"])
+        self.assertIsNone(host._call_context)
+        with self.assertRaises(curator.RoutePausedError):
+            host.complete([])
+        self.assertEqual(len(seen), 2)
+
     def test_host_curator_refreshes_turn_context_and_releases_when_idle(self):
         import contextvars
         import time

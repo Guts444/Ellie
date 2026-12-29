@@ -928,11 +928,19 @@ class HostCurator:
 
     def _release_call_context(self):
         with self.guard:
+            # notify() can schedule another turn between parking and this callback.
+            # Follow notify()'s lock order and keep the new turn's profile binding.
+            if self.worker is not None:
+                with self.worker.guard:
+                    if self.worker.due is not None:
+                        return
             self._call_context = None
 
     def _run_in_context(self, fn, *args, **kwargs):
         with self.guard:
             call_ctx = self._call_context
+            if call_ctx is None and (self.worker is not None or self.closed):
+                raise RoutePausedError("Hermes curation requires an active turn context")
         if call_ctx is not None:
             return call_ctx.copy().run(fn, *args, **kwargs)
         return fn(*args, **kwargs)
