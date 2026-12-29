@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -901,6 +902,15 @@ def status(ctx, args):
         )
 
 
+def _is_task_trust_error(exc: BaseException) -> bool:
+    """Detect Hermes PluginLlmTrustError in both in-process and hosted isolation."""
+    if type(exc).__name__ == "PluginLlmTrustError":
+        return True
+    if getattr(exc, "type_name", None) == "PluginLlmTrustError":
+        return True
+    return isinstance(exc, PermissionError) and "auxiliary task" in str(exc).lower()
+
+
 class HostCurator:
     """The SDK activation owns host-managed services (LLM and scoped secrets)."""
 
@@ -913,6 +923,19 @@ class HostCurator:
         self.guard = Lock()
         self.worker = None
         self.closed = False
+        self._call_context = None
+        self._trust_denied = None
+
+    def _release_call_context(self):
+        with self.guard:
+            self._call_context = None
+
+    def _run_in_context(self, fn, *args, **kwargs):
+        with self.guard:
+            call_ctx = self._call_context
+        if call_ctx is not None:
+            return call_ctx.copy().run(fn, *args, **kwargs)
+        return fn(*args, **kwargs)
 
     def _resolve_secret(self):
         return resolve_api_key(
@@ -928,9 +951,14 @@ class HostCurator:
         return key
 
     def check_ready(self):
-        if self.closed or Path(self.services.profile_home).resolve() != self.home:
+        with self.guard:
+            closed = self.closed
+            denied = self._trust_denied
+        if closed or Path(self.services.profile_home).resolve() != self.home:
             self.api_key = None
             raise RoutePausedError("Profile no longer active")
+        if denied:
+            raise RoutePausedError(denied)
         if not _selected_memory(self.home):
             self.api_key = None
             raise RoutePausedError("Ellie is no longer the selected memory provider")
@@ -949,25 +977,51 @@ class HostCurator:
                 raise RoutePausedError("OpenCode Go credential unavailable")
             self.api_key = key
         else:
-            _confirmed_route(self.services, self.config, home=self.home)
+            self._run_in_context(
+                _confirmed_route, self.services, self.config, home=self.home
+            )
         if self.closed:
             self.api_key = None
             raise RoutePausedError("Profile no longer active")
 
     def complete(self, messages):
         self.check_ready()
-        return self.services.llm.complete(
-            messages,
-            task=self.task,
-            max_tokens=4096,
-            temperature=0,
-            timeout=45,
-            purpose="Ellie memory curation",
-        )
+        try:
+            return self._run_in_context(
+                self.services.llm.complete,
+                messages,
+                task=self.task,
+                max_tokens=4096,
+                temperature=0,
+                timeout=45,
+                purpose="Ellie memory curation",
+            )
+        except Exception as exc:
+            if _is_task_trust_error(exc):
+                reason = (
+                    f"Hermes denied auxiliary task {self.task}; restart Hermes or run "
+                    f"{_cli(self.services)} ellie status"
+                )
+                with self.guard:
+                    self._trust_denied = reason
+                    self._call_context = None
+                raise RoutePausedError(reason) from None
+            raise
 
     def notify(self):
+        # Capture the current turn's profile context for Hermes-routed calls on each
+        # turn.end notification (overwriting any previous turn's snapshot) so in-process
+        # multiplexed gateways resolve this profile's auxiliary task and rotated secrets,
+        # while direct OpenCode Go stays context-free and reads live Services.secrets.
+        turn_ctx = (
+            contextvars.copy_context()
+            if self.config["provider"] == "hermes"
+            else None
+        )
         with self.guard:
             if self.closed:
+                return
+            if self.config["provider"] == "hermes" and self._trust_denied:
                 return
             if self.worker is None:
                 if (
@@ -975,6 +1029,8 @@ class HostCurator:
                     or settings(self.home / "plugin-data" / "ellie") != self.config
                 ):
                     return
+                if turn_ctx is not None:
+                    self._call_context = turn_ctx
                 engine = Engine(self.home)
                 try:
                     if self.config["provider"] == "opencode-go":
@@ -991,21 +1047,28 @@ class HostCurator:
                             self.config,
                             llm=self.complete,
                             ready=self.check_ready,
+                            on_idle=self._release_call_context,
                             inherit_context=False,
                         )
                 except Exception:
+                    self._call_context = None
                     engine.close()
                     raise
             else:
+                if turn_ctx is not None:
+                    self._call_context = turn_ctx
                 self.worker.schedule()
 
     def close(self):
         with self.guard:
             self.closed = True
             self.api_key = None
-            if self.worker is not None:
-                self.worker.close()
-                self.worker.engine.close()
+            self._call_context = None
+            worker = self.worker
+            self.worker = None
+        if worker is not None:
+            worker.close()
+            worker.engine.close()
 
 
 def _set_task_defaults(plugin, values: dict[str, object]) -> None:
@@ -1032,6 +1095,7 @@ def register_wizard(plugin):
         defaults=dict(_DEFAULT_TASK),
     )
     active = {}
+    active_lock = Lock()
 
     @plugin.setup
     def activate(ctx):
@@ -1055,11 +1119,13 @@ def register_wizard(plugin):
                         cli,
                     )
                 consumer = HostCurator(ctx.services, cfg, None, api_key=api_key)
-                active[home] = consumer
+                with active_lock:
+                    active[home] = consumer
 
                 def close_direct():
-                    if active.get(home) is consumer:
-                        active.pop(home, None)
+                    with active_lock:
+                        if active.get(home) is consumer:
+                            active.pop(home, None)
                     consumer.close()
 
                 ctx.on_cleanup(close_direct)
@@ -1098,11 +1164,13 @@ def register_wizard(plugin):
             defaults["base_url"] = endpoint
         _set_task_defaults(plugin, defaults)
         consumer = HostCurator(ctx.services, cfg, TASK_NAME)
-        active[home] = consumer
+        with active_lock:
+            active[home] = consumer
 
         def close():
-            if active.get(home) is consumer:
-                active.pop(home, None)
+            with active_lock:
+                if active.get(home) is consumer:
+                    active.pop(home, None)
             consumer.close()
 
         ctx.on_cleanup(close)
@@ -1110,9 +1178,12 @@ def register_wizard(plugin):
     @plugin.on(turn.end)
     def finished(ctx, event):
         platform = (getattr(event, "platform", None) or "").strip().lower()
-        if not active or platform not in {"cli", "tui", "gui", "desktop"}:
+        if platform not in {"cli", "tui", "gui", "desktop"}:
             return
-        consumer = active.get(Path(ctx.services.profile_home).resolve())
+        with active_lock:
+            if not active:
+                return
+            consumer = active.get(Path(ctx.services.profile_home).resolve())
         if consumer is not None:
             cli = _cli(ctx.services)
             try:

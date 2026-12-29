@@ -14,7 +14,7 @@ hermes ellie setup
 
 (When installing directly from GitHub before catalog approval, replace `ellie` in step 1 with `Guts444/Ellie/ellie`.)
 
-Restart Hermes after setup, then verify with `hermes ellie status` and `hermes memory status`.
+Restart Hermes after setup (or restart the shared gateway / Hermes Desktop after installing or updating Ellie on a multiplexed profile so each profile registers its `ellie_curator` task), then verify with `hermes ellie status` and `hermes memory status`.
 
 ## What Ellie registers
 

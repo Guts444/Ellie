@@ -327,6 +327,7 @@ class Curator:
         get_api_key=None,
         llm=None,
         ready=None,
+        on_idle=None,
         inherit_context=True,
     ):
         self.owner = uuid.uuid4().hex
@@ -335,6 +336,7 @@ class Curator:
         self.route = route_id(config)
         self.llm = llm
         self.ready = ready
+        self._on_idle = on_idle
         self._paused_reason = None
         self.share_existing_facts = bool(config.get("share_existing_facts", False))
         self.api_key = api_key
@@ -416,6 +418,13 @@ class Curator:
         except RuntimeError:
             LOG.warning("Ellie activity marker update failed")
 
+    def _notify_idle(self):
+        if self._on_idle is not None:
+            try:
+                self._on_idle()
+            except Exception:
+                LOG.debug("Ellie idle callback failed", exc_info=True)
+
     def heartbeat(self):
         """Refresh the 5-minute active-turn marker during lengthy multi-tool turns."""
         now = time.monotonic()
@@ -423,7 +432,7 @@ class Curator:
             if self.stop.is_set() or now - self.last_heartbeat < 60:
                 return
             self.last_heartbeat = now
-            self.due = max(self.due, now + 300)
+            self.due = now + 300 if self.due is None else max(self.due, now + 300)
         try:
             self.engine.call("activity", token=self.owner, active=True)
         except RuntimeError:
@@ -457,11 +466,17 @@ class Curator:
             return
         while not self.stop.is_set():
             with self.guard:
-                wait_s = max(0.0, self.due - time.monotonic())
+                wait_s = (
+                    None if self.due is None else max(0.0, self.due - time.monotonic())
+                )
             self.wake.wait(wait_s)
             with self.guard:
                 self.wake.clear()
-                if self.stop.is_set() or self.due > time.monotonic():
+                if (
+                    self.stop.is_set()
+                    or self.due is None
+                    or self.due > time.monotonic()
+                ):
                     continue
                 self.due = time.monotonic() + 15
                 epoch = self.epoch
@@ -487,9 +502,13 @@ class Curator:
                 if reason != self._paused_reason:
                     self._paused_reason = reason
                     LOG.warning("Ellie curation paused (%s)", reason)
+                idle_now = False
                 with self.guard:
                     if epoch == self.epoch:
-                        self.due = time.monotonic() + 300.0
+                        idle_now = self._on_idle is not None
+                        self.due = None if idle_now else time.monotonic() + 300.0
+                if idle_now:
+                    self._notify_idle()
                 continue
             except Exception as exc:
                 LOG.warning("Ellie queue unavailable (%s)", type(exc).__name__)
@@ -500,16 +519,23 @@ class Curator:
             if not token:
                 now_ms = int(time.time() * 1000)
                 next_ms = batch.get("next", 0)
+                idle_now = False
                 if batch.get("busy"):
                     delay = 15.0
                 elif isinstance(next_ms, (int, float)) and next_ms > now_ms:
                     delay = min(300.0, max(1.0, (next_ms - now_ms) / 1000.0))
                 else:
-                    # Queue is empty (or all items are paused); avoid polling every 15s.
+                    # Queue is empty (or all items are paused); avoid polling every 15s
+                    # and release any turn-scoped context held for Hermes-routed calls.
                     delay = 300.0
+                    idle_now = self._on_idle is not None
+                parked = False
                 with self.guard:
                     if epoch == self.epoch:
-                        self.due = time.monotonic() + delay
+                        parked = idle_now
+                        self.due = None if parked else time.monotonic() + delay
+                if parked:
+                    self._notify_idle()
                 continue
             with self.guard:
                 if self.stop.is_set():
@@ -585,12 +611,16 @@ class Curator:
                 if reason != self._paused_reason:
                     self._paused_reason = reason
                     LOG.warning("Ellie curation paused (%s)", reason)
+                parked = False
                 with self.guard:
                     stopped = self.stop.is_set()
                     if self.active_token == token:
                         self.active_token = None
                     if not stopped and epoch == self.epoch:
-                        self.due = time.monotonic() + 300.0
+                        parked = self._on_idle is not None
+                        self.due = None if parked else time.monotonic() + 300.0
+                if parked:
+                    self._notify_idle()
                 if not stopped:
                     try:
                         self.engine.call("release", token=token, failed=False)

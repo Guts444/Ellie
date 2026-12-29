@@ -52,7 +52,7 @@ Hermes selects the memory provider and enables its extra commands separately. Th
 - **Files and credentials:** Reads `<HERMES_HOME>/config.yaml` (to check `memory.provider`, `auxiliary.ellie_curator` overrides, and custom provider config declarations) and stores its SQLite database, settings and optional model cache under `<HERMES_HOME>/plugin-data/ellie`. Never reads `.env`, `auth.json`, browser profiles or keychains directly; optional direct OpenCode Go credentials are read exclusively through Hermes's SDK `Services.secrets` API by the SDK curator consumer. No shell commands, no external daemon, no telemetry and no self-updater.
 - **Background threads and routing:** Runs bounded in-process daemon threads for CPU embedding and (when opted in) idle curation, released cleanly on shutdown/unload. Hermes manages credentials and potential fallback providers for Hermes-routed calls; a fallback can send data to another provider. If `config.yaml` sets an explicit routing override under `auxiliary.ellie_curator`, Ellie pauses curation without burning retries until that override is removed. For built-in providers chosen from the picker and sign-in/OAuth providers whose endpoint is hidden by Hermes, Ellie cannot fingerprint hidden endpoint overrides or account switches — re-run setup if you change accounts or endpoints. Use the direct local option if you need loopback-only requests.
 
-**Restart Hermes** after setup. Run `hermes ellie status` to check the saved settings and queue, and `hermes memory status` to confirm provider selection. Try a simple preference in chat, let curation finish, and start a new session. If the route changes, run `hermes ellie setup` again. Existing queued excerpts stay with the original route. Reconfiguring replaces the curation settings, including advanced overrides, and keeps your stored memories.
+**Restart Hermes** after setup. When installing or updating Ellie on a **shared/multiplexed Hermes gateway** (including Hermes Desktop serving secondary profiles), restart the shared gateway (`hermes gateway restart` or restart Hermes Desktop) so each served profile reloads the updated plugin and registers its `ellie_curator` auxiliary task. Run `hermes ellie status` to check the saved settings and queue, and `hermes memory status` to confirm provider selection. Try a simple preference in chat, let curation finish, and start a new session. If the route changes, run `hermes ellie setup` again. Existing queued excerpts stay with the original route. Reconfiguring replaces the curation settings, including advanced overrides, and keeps your stored memories.
 
 ## Install from a local checkout
 
@@ -161,6 +161,13 @@ Close Hermes before editing. These independent examples use placeholder IDs.
 | Clear pending curation queue items | `clear-queue --confirm` |
 | Clear Ellie's database contents | `forget-all --confirm` |
 | Re-enable paused or deferred queue items | `retry` |
+
+**Resuming paused queue rows without deleting history.** If background curation previously paused rows after repeated errors (for example after four failures while upgrading or fixing a route), you can re-enable them without deleting any messages or facts:
+
+1. Close Hermes / stop the shared gateway so no worker holds a queue lease.
+2. Check pending and paused counts with `python manage.py --home <HERMES_HOME> status`.
+3. Run `python manage.py --home <HERMES_HOME> retry` — this resets `attempts=0` and `retry=0` on **all unleased queue rows** in that profile's database (leaving stored history and facts intact; rows belonging to another route stay unclaimed until that route is active or cleared with `clear-queue`).
+4. Restart Hermes / the shared gateway; eligible rows for the active route resume after the next local turn.
 
 Start fresh after editing. Erasure applies only to Ellie's database. It cannot remove separate Hermes transcripts, cached prompts, model-provider copies or backups.
 

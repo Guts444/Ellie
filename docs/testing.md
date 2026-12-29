@@ -25,7 +25,15 @@ python -B tests/hermes_wizard.py host --alternate
 python -B tests/hermes_wizard.py host --lifecycle
 python -B tests/hermes_wizard.py host --desktop
 python -B tests/hermes_wizard.py host --opencode-go
+python -B tests/hermes_multiplex.py in_process
+python -B tests/hermes_multiplex.py in_process --dual-profiles
+python -B tests/hermes_multiplex.py in_process --cred-lifecycle
+python -B tests/hermes_multiplex.py host
+python -B tests/hermes_multiplex.py host --dual-profiles
+python -B tests/hermes_multiplex.py host --cred-lifecycle
 ```
+
+`tests/hermes_multiplex.py` exercises a shared multiplexed Hermes gateway (`set_multiplex_active(True)`) with distinct launch and served secondary profile homes across both `in_process` and `host` plugin isolation. It covers secondary-profile Desktop curation after the originating turn scope exits (with launch decoy credentials/server receiving zero traffic, `reasoning_effort: low` vs chat `max`, fact + source persistence, queue drain, cross-session recall, and idle context release), dual-profile operation where both launch and secondary profiles register `ellie_curator` with distinct models/endpoints/credentials and zero cross-profile traffic, and credential rotation, removal (pausing with zero sends and zero retry attempts), and restoration across turns.
 
 `tests/desktop_and_providers.py` exercises real Hermes 1.1.2 `gateway.session.build_session_key`, `gateway.owner_identity.host_owner_subject`, `agent.agent_init_memory_provider._memory_provider_init_kwargs`, `MemoryManager`, `HostModels`, `auxiliary_client` and lifecycle hooks against isolated temporary profiles and loopback HTTP fixtures. It covers CLI/TUI/GUI/Desktop initialization (including Desktop gateway metadata, `main~` profile namespaces and post-compaction lineage), fail-closed rejection of 24 external/unauthorized contexts (Telegram, Discord, group chats, spoofed `platform="desktop"` keys, detached chats, peer Bot Chats with `user_id="api-peer"`, remote logins, cross-profile keys, subagents, cron jobs and bot turns), actual SQLite creation and persistence, automatic curation and cross-session semantic/keyword recall, corrections and targeted forgetting via `manage.py`, concurrent profile isolation, provider aliases/local servers/`moa` exclusion/switching/credential removal, independent `agent.reasoning_effort: max` vs `auxiliary.ellie_curator.reasoning_effort: low`, and automatic recovery when a provider rejects `reasoning_effort` with HTTP 400.
 

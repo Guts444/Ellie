@@ -627,6 +627,146 @@ class WizardTests(unittest.TestCase):
                 for cb in cleanups:
                     cb()
 
+    def test_task_trust_denial_pauses_cleanly_without_retry_burn_or_repeated_claims(self):
+        import time
+
+        self.assertIn("Saved", self.run_setup("keyword", "main"))
+        cfg = curator.settings(self.directory)
+        cfg["idle_seconds"] = 1
+        self.path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        class PluginLlmTrustError(PermissionError):
+            pass
+
+        class FakeHostTrustError(RuntimeError):
+            type_name = "PluginLlmTrustError"
+
+        for label, err in (
+            (
+                "in_process",
+                PluginLlmTrustError(
+                    "Plugin 'ellie' cannot route through auxiliary task 'ellie_curator' secret-leak-check"
+                ),
+            ),
+            ("host", FakeHostTrustError("remote PluginLlmTrustError secret-leak-check")),
+        ):
+            with self.subTest(label=label):
+                with Engine(self.home) as eng:
+                    eng.call("forget-all")
+                    eng.call(
+                        "capture",
+                        session=f"trust-{label}",
+                        user="I prefer dark roast coffee.",
+                        assistant="Noted.",
+                        notes=[],
+                        sources=[],
+                        generation=eng.call("meta")["generation"],
+                        curate=True,
+                        route=curator.route_id(cfg),
+                    )
+                self.ctx.services.llm.complete.reset_mock()
+                self.ctx.services.llm.complete.side_effect = err
+                worker = wizard.HostCurator(self.ctx.services, cfg, wizard.TASK_NAME)
+                self.addCleanup(worker.close)
+                with self.assertLogs("ellie.curator", level="WARNING") as logs:
+                    worker.notify()
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and self.ctx.services.llm.complete.call_count < 1:
+                        time.sleep(0.05)
+                    time.sleep(0.25)
+                    # A subsequent turn notification in the same broken activation must not
+                    # re-claim or re-invoke the denied task.
+                    worker.notify()
+                    time.sleep(0.25)
+                self.assertEqual(self.ctx.services.llm.complete.call_count, 1)
+                self.assertIsNone(worker._call_context)
+                self.assertIsNotNone(worker._trust_denied)
+                with self.assertRaises(curator.RoutePausedError) as cm:
+                    worker.check_ready()
+                self.assertIn("Hermes denied auxiliary task ellie_curator", str(cm.exception))
+                self.assertNotIn("secret-leak-check", str(cm.exception))
+                self.assertNotIn("secret-leak-check", "\n".join(logs.output))
+                with closing(sqlite3.connect(self.directory / "ellie.sqlite3")) as db:
+                    self.assertEqual(
+                        db.execute("SELECT attempts, retry, lease FROM queue").fetchall(),
+                        [(0, 0, None)],
+                    )
+                worker.close()
+
+    def test_host_curator_refreshes_turn_context_and_releases_when_idle(self):
+        import contextvars
+        import time
+
+        self.assertIn("Saved", self.run_setup("keyword", "main"))
+        cfg = curator.settings(self.directory)
+        cfg["idle_seconds"] = 1
+        self.path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        tag_var = contextvars.ContextVar("ellie_test_turn_tag", default="none")
+        seen_tags = []
+
+        def fake_complete(messages, **kwargs):
+            seen_tags.append(tag_var.get())
+            return json.dumps({"facts": [], "episode": []})
+
+        self.ctx.services.llm.complete.side_effect = fake_complete
+        worker = wizard.HostCurator(self.ctx.services, cfg, wizard.TASK_NAME)
+        self.addCleanup(worker.close)
+
+        with Engine(self.home) as eng:
+            eng.call(
+                "capture",
+                session="ctx-s1",
+                user="I enjoy woodworking.",
+                assistant="Great.",
+                notes=[],
+                sources=[],
+                generation=0,
+                curate=True,
+                route=curator.route_id(cfg),
+            )
+
+        tok1 = tag_var.set("turn-1")
+        try:
+            worker.notify()
+        finally:
+            tag_var.reset(tok1)
+        # Originating turn context already exited (tag_var back to "none").
+        self.assertEqual(tag_var.get(), "none")
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and (len(seen_tags) < 1 or worker._call_context is not None):
+            time.sleep(0.05)
+        self.assertEqual(seen_tags, ["turn-1"])
+        # Once queue drains to empty, the captured turn context is released.
+        self.assertIsNone(worker._call_context)
+
+        # Turn 2 with a refreshed context value must run with "turn-2", not frozen "turn-1".
+        with Engine(self.home) as eng:
+            eng.call(
+                "capture",
+                session="ctx-s2",
+                user="I enjoy sailing.",
+                assistant="Nice.",
+                notes=[],
+                sources=[],
+                generation=0,
+                curate=True,
+                route=curator.route_id(cfg),
+            )
+        tok2 = tag_var.set("turn-2")
+        try:
+            worker.notify()
+        finally:
+            tag_var.reset(tok2)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and (len(seen_tags) < 2 or worker._call_context is not None):
+            time.sleep(0.05)
+        self.assertEqual(seen_tags, ["turn-1", "turn-2"])
+        self.assertIsNone(worker._call_context)
+        worker.close()
+
     def test_custom_credential_removal_rotation_and_keyless_local_server(self):
         # 1. Unnamed custom with model.api_key: rotation passes, removal pauses, restore resumes.
         self.profile.write_text(
