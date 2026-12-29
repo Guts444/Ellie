@@ -18,10 +18,10 @@ Restart Hermes after setup, then verify with `hermes ellie status` and `hermes m
 
 ## What Ellie registers
 
-- **Memory provider:** `ellie` (captures completed turns, injects a bounded opening brief and per-turn `prefetch` recall, exposes `ellie_search` and `ellie_note` tools).
+- **Memory provider:** `ellie` (captures completed turns on local CLI, TUI, GUI and Desktop sessions — including Hermes Desktop local-gateway DM sessions owned by the local OS user — while isolating against external messaging platforms, group chats, threads, detached chats, peer Bot Chats, cross-profile namespaces, subagents and cron jobs; injects a bounded opening brief and per-turn `prefetch` recall; exposes `ellie_search` and `ellie_note` tools).
 - **Hook:** `on_session_end` (wakes opt-in background curation on local CLI/TUI/GUI/Desktop turns without reading message bodies).
 - **CLI commands:** `hermes ellie setup`, `hermes ellie status`.
-- **Auxiliary task:** `ellie_curator` (updated from your confirmed wizard selection; pauses cleanly without consuming retries if `config.yaml` sets an explicit routing override, changes models/endpoints, or drops an expected credential).
+- **Auxiliary task:** `ellie_curator` (updated from your confirmed wizard selection across any auxiliary-capable Hermes provider or local server; preserves independent `auxiliary.ellie_curator.reasoning_effort` and `timeout`, and pauses cleanly without consuming retries if `config.yaml` sets an explicit routing override, changes models/endpoints, or drops an expected credential). Local capture, recall, manual `ellie_note` and forgetting stay usable independently of curator availability.
 
 ## Disclosures
 

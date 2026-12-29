@@ -41,6 +41,7 @@ class Model(BaseHTTPRequestHandler):
                 body.get("temperature"),
             )
         )
+        self.server.reasoning_efforts.append(body.get("reasoning_effort"))
         data = {
             "facts": [
                 {
@@ -97,6 +98,10 @@ def _scrub_env(home: Path) -> None:
         ):
             os.environ.pop(key, None)
     os.environ["HERMES_HOME"] = str(home)
+    os.environ["HERMES_DATA_DIR_SUFFIX"] = "_ellie_test_isolated"
+    appdata = home.parent / "_isolated_appdata"
+    appdata.mkdir(parents=True, exist_ok=True)
+    os.environ["LOCALAPPDATA"] = str(appdata)
     os.environ["ELLIE_EMBEDDING_DIRECTORY"] = ""
 
 
@@ -146,6 +151,7 @@ def exercise(home, server, isolation, alternate):
     url = f"http://127.0.0.1:{server.server_port}"
     server.calls = []
     server.get_calls = []
+    server.reasoning_efforts = []
     server.delay_seconds = 0.0
     server.post_started = threading.Event()
     server.expected_auth = "Bearer fixture-alt" if alternate else "Bearer fixture-key"
@@ -225,6 +231,7 @@ def exercise_lifecycle(home, server, isolation):
     url = f"http://127.0.0.1:{server.server_port}"
     server.calls = []
     server.get_calls = []
+    server.reasoning_efforts = []
     server.delay_seconds = 0.0
     server.post_started = threading.Event()
     server.expected_auth = "Bearer fixture-rotated"
@@ -761,12 +768,140 @@ def exercise_opencode_go(root, isolation):
         reset_hermes_home_override(tok)
 
 
+def exercise_desktop(home, server, isolation):
+    """Exercise genuine Hermes 1.1.2 Desktop gateway metadata + independent reasoning in in_process or host isolation."""
+    _scrub_env(home)
+    shutil.copytree(
+        Path(__file__).resolve().parents[1] / "ellie", home / "plugins" / "ellie"
+    )
+    url = f"http://127.0.0.1:{server.server_port}"
+    server.calls = []
+    server.get_calls = []
+    server.reasoning_efforts = []
+    server.delay_seconds = 0.0
+    server.post_started = threading.Event()
+    server.expected_auth = "Bearer fixture-key"
+    config = _base_config(url, isolation)
+    config["agent"] = {"reasoning_effort": "max"}
+    config["auxiliary"] = {"ellie_curator": {"reasoning_effort": "low"}}
+    (home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+
+    from gateway.config import Platform
+    from gateway.owner_identity import host_owner_subject
+    from gateway.session import SessionSource, build_session_key
+    from hermes_cli.plugins import (
+        discover_plugins,
+        get_plugin_auxiliary_tasks,
+        get_plugin_manager,
+        invoke_hook,
+    )
+    from plugins.memory import load_memory_provider
+
+    discover_plugins(force=True)
+    parser = argparse.ArgumentParser()
+    get_plugin_manager()._cli_commands["ellie"]["setup_fn"](parser)
+
+    def choose(title, options, selected, *args):
+        if title == "Recall":
+            return 1
+        return 0
+
+    _invoke_cli(parser, "setup", choose)
+    cfg = home / "plugin-data/ellie/curation.json"
+    saved = json.loads(cfg.read_text(encoding="utf-8"))
+    saved["idle_seconds"] = 1
+    cfg.write_text(json.dumps(saved), encoding="utf-8")
+    _invoke_cli(parser, "status", choose)
+
+    discover_plugins(force=True)
+    ellie_tasks = [
+        t["key"] for t in get_plugin_auxiliary_tasks() if t["key"].startswith("ellie_")
+    ]
+    assert ellie_tasks == ["ellie_curator"], ellie_tasks
+
+    owner = host_owner_subject()
+    sid1 = "local-desktop-iso-1"
+    src1 = SessionSource(
+        platform=Platform.LOCAL,
+        chat_id=sid1,
+        user_id=owner,
+        chat_type="dm",
+        profile="ellie",
+    )
+    gw_key1 = build_session_key(src1, profile="ellie")
+
+    provider = load_memory_provider("ellie")
+    assert provider is not None
+    try:
+        provider.initialize(
+            sid1,
+            platform="desktop",
+            hermes_home=str(home),
+            agent_context="primary",
+            agent_identity="ellie",
+            gateway_session_key=gw_key1,
+            chat_id=sid1,
+            chat_type="dm",
+            user_id=owner,
+        )
+        assert provider.engine is not None, "Desktop session left engine inactive"
+        assert (cfg.parent / "ellie.sqlite3").is_file(), "ellie.sqlite3 not created"
+        provider.on_turn_start(1, SAMPLE)
+        provider.sync_turn(SAMPLE, "OK", session_id=sid1)
+        invoke_hook(
+            "on_session_end", platform="desktop", session_id=sid1, completed=True
+        )
+        with closing(sqlite3.connect(cfg.parent / "ellie.sqlite3")) as db:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if db.execute("SELECT count(*) FROM facts").fetchone()[0]:
+                    break
+                time.sleep(0.15)
+            assert server.calls == [
+                ("/v1/chat/completions", "fixture", True, True, 0)
+            ], server.calls
+            assert server.reasoning_efforts == ["low"], server.reasoning_efforts
+            assert db.execute("SELECT text FROM facts").fetchall() == [(SAMPLE,)]
+            assert db.execute("SELECT count(*) FROM queue").fetchone() == (0,)
+
+        # Verify cross-session opening brief & prefetch on a second Desktop session.
+        sid2 = "local-desktop-iso-2"
+        src2 = SessionSource(
+            platform=Platform.LOCAL,
+            chat_id=sid2,
+            user_id=owner,
+            chat_type="dm",
+            profile="ellie",
+        )
+        gw_key2 = build_session_key(src2, profile="ellie")
+        provider.initialize(
+            sid2,
+            platform="desktop",
+            hermes_home=str(home),
+            agent_context="primary",
+            agent_identity="ellie",
+            gateway_session_key=gw_key2,
+            chat_id=sid2,
+            chat_type="dm",
+            user_id=owner,
+        )
+        assert SAMPLE in provider.system_prompt_block()
+        assert SAMPLE in provider.prefetch("cobalt blue teapots", session_id=sid2)
+    finally:
+        provider.shutdown()
+        get_plugin_manager().unload()
+    print(
+        f"PASS {isolation} desktop · gateway_session_key active, DB+fact persisted, reasoning_effort=low (!=max), cross-session recall"
+    )
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("isolation", choices=["host", "in_process"])
     p.add_argument("--alternate", action="store_true")
     p.add_argument("--lifecycle", action="store_true")
     p.add_argument("--opencode-go", action="store_true")
+    p.add_argument("--desktop", action="store_true")
     args = p.parse_args()
     with (
         tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp,
@@ -779,6 +914,8 @@ if __name__ == "__main__":
                 exercise_opencode_go(Path(temp), args.isolation)
             elif args.lifecycle:
                 exercise_lifecycle(Path(temp), server, args.isolation)
+            elif args.desktop:
+                exercise_desktop(Path(temp), server, args.isolation)
             else:
                 exercise(Path(temp), server, args.isolation, args.alternate)
         finally:

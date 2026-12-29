@@ -10,6 +10,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 
 from hermes_sdk import CliResult, turn
 from hermes_sdk.services import Choice
@@ -27,9 +28,11 @@ from .engine import Engine
 LOG = logging.getLogger(__name__)
 TASK_NAME = "ellie_curator"
 _DEFAULT_TASK = {"provider": "auto", "model": "", "timeout": 45}
-_LOCAL_ALIASES = frozenset(
-    {"custom", "ollama", "vllm", "lmstudio", "llamacpp", "sglang", "local"}
+_MANAGED_LOCAL_PROVIDERS = frozenset({"lmstudio", "llamacpp"})
+_LOCAL_CUSTOM_FALLBACK = frozenset(
+    {"custom", "ollama", "vllm", "lmstudio", "llamacpp", "llama.cpp", "llama-cpp", "local"}
 )
+_EXPLICIT_ENDPOINT_FALLBACK = frozenset({"custom", "ollama", "vllm", "local"})
 _NO_PROBE_PROVIDER = "_none"
 _AUX_ROUTING_KEYS = frozenset(
     {
@@ -269,12 +272,79 @@ def _configured_providers(models):
     )
 
 
-def _find_provider(rows, target: str):
+def _normalize_provider(models, target: str) -> str:
+    raw = str(target or "").strip().lower()
+    if not raw:
+        return ""
+    fn = getattr(models, "normalize_provider", None)
+    if callable(fn):
+        try:
+            norm = fn(raw)
+            if isinstance(norm, str) and norm.strip():
+                return norm.strip().lower()
+        except Exception:
+            pass
+    return raw
+
+
+def _same_provider(models, left: str, right: str) -> bool:
+    l = str(left or "").strip().lower()
+    r = str(right or "").strip().lower()
+    if not l or not r:
+        return False
+    if l == r:
+        return True
+    nl = _normalize_provider(models, l)
+    nr = _normalize_provider(models, r)
+    if nl == nr and nl != "custom":
+        return True
+    return {nl, nr} == {"openai", "openai-api"}
+
+
+def _is_local_custom_alias(models, home: Path | None, target: str) -> bool:
+    raw = str(target or "").strip().lower()
+    if not raw:
+        return False
+    if home is not None and _is_named_custom_target(home, raw):
+        return False
+    norm = _normalize_provider(models, raw)
+    return (
+        norm == "custom"
+        or norm in _MANAGED_LOCAL_PROVIDERS
+        or raw in _LOCAL_CUSTOM_FALLBACK
+    )
+
+
+def _requires_explicit_endpoint(models, home: Path | None, target: str) -> bool:
+    raw = str(target or "").strip().lower()
+    if not raw:
+        return False
+    if home is not None and _is_named_custom_target(home, raw):
+        return False
+    norm = _normalize_provider(models, raw)
+    if norm in _MANAGED_LOCAL_PROVIDERS:
+        return False
+    return norm == "custom" or raw in _EXPLICIT_ENDPOINT_FALLBACK
+
+
+def _find_provider(rows, target: str, *, models=None):
     exact = next((r for r in rows if r.id == target), None)
     if exact is not None:
         return exact
     lowered = target.lower()
-    return next((r for r in rows if r.id.lower() == lowered), None)
+    ci = next((r for r in rows if r.id.lower() == lowered), None)
+    if ci is not None or models is None:
+        return ci
+    norm = _normalize_provider(models, lowered)
+    if not norm or norm == "custom":
+        return None
+    for row in rows:
+        rid = row.id.lower()
+        if rid == norm or _normalize_provider(models, rid) == norm:
+            return row
+    if norm == "openai":
+        return next((r for r in rows if r.id.lower() == "openai-api"), None)
+    return None
 
 
 def _hermes_config(models, main, ui, mode, cli, home: Path | None = None):
@@ -282,19 +352,23 @@ def _hermes_config(models, main, ui, mode, cli, home: Path | None = None):
     row = None
     if mode == "main":
         target, model, url = main.provider, main.model, main.base_url
-        if target.lower() == "custom" and not _safe_endpoint(url):
+        if _requires_explicit_endpoint(models, home, target) and not _safe_endpoint(url):
             raise SetupError(
                 f"Custom endpoint URL is missing. Configure a custom base URL with {cli} model first."
             )
-        if target.lower() not in _LOCAL_ALIASES:
-            row = _find_provider(_configured_providers(models), target)
+        if not _is_local_custom_alias(models, home, target):
+            row = _find_provider(_configured_providers(models), target, models=models)
             if row is None:
                 raise SetupError(
                     f"Provider {target} has no active credential in this profile. Configure it with {cli} model first."
                 )
+            target = row.id
+            if not _safe_endpoint(url) and getattr(row, "base_url", ""):
+                url = row.base_url
             sign_in = bool(getattr(row, "sign_in", False))
     else:
-        rows = _available(models, main)
+        route_ref = main or SimpleNamespace(provider="", model="", base_url="")
+        rows = _available(models, route_ref)
         if not rows:
             raise SetupError(f"Configure a provider with {cli} model first.")
         target = _selected(
@@ -304,16 +378,21 @@ def _hermes_config(models, main, ui, mode, cli, home: Path | None = None):
                 searchable=True,
             )
         )
-        row = _find_provider(rows, target)
+        row = _find_provider(rows, target, models=models)
         if row is None:
             raise SetupError("Selected provider is no longer available.")
+        target = row.id
         url = row.base_url
         sign_in = bool(getattr(row, "sign_in", False))
-        if target.lower() == "custom" and not _safe_endpoint(url):
+        if _requires_explicit_endpoint(models, home, target) and not _safe_endpoint(url):
             raise SetupError(
                 f"Custom endpoint URL is missing. Configure a custom base URL with {cli} model first."
             )
-        current = main.model if target == main.provider else ""
+        current = (
+            route_ref.model
+            if _same_provider(models, target, route_ref.provider)
+            else ""
+        )
         listed = models.models(target, current_model=current, current_base_url=url)
         manual = "__manual__"
         options = [Choice(m, m) for m in listed] + [Choice(manual, "Enter a model ID")]
@@ -352,7 +431,7 @@ def _hermes_config(models, main, ui, mode, cli, home: Path | None = None):
         cfg["auth_expected"] = has_cred
         meta["keyless"] = not has_cred
         meta["key_cmd"] = uses_key_cmd
-    elif target.lower() in _LOCAL_ALIASES:
+    elif _is_local_custom_alias(models, home, target):
         meta["local_alias"] = True
     return cfg, meta
 
@@ -368,16 +447,19 @@ def _curation(ctx, home, cli):
     main_ok = bool(
         main
         and main.provider
-        and main.provider.lower() not in ("auto", "main")
+        and main.provider.lower() not in ("auto", "main", "moa")
         and main.model
         and main.model.strip().lower() != "auto"
-        and (main.provider.lower() != "custom" or bool(_safe_endpoint(main.base_url)))
+        and (
+            not _requires_explicit_endpoint(models, home, main.provider)
+            or bool(_safe_endpoint(main.base_url))
+        )
     )
     if main_ok:
         choices.append(
             Choice("main", "Use my Hermes model", f"{main.provider} / {main.model}")
         )
-    if main:
+    if models is not None:
         choices.append(Choice("picker", "Choose another Hermes provider or model"))
     choices.extend(
         [
@@ -703,15 +785,19 @@ def _confirmed_route(
                 raise RoutePausedError("Custom provider credential removed")
         return endpoint, False
     if cfg["source"] == "main":
-        if (main.provider, main.model) != (target, cfg["model"]):
+        if not _same_provider(services.models, main.provider, target) or main.model != cfg["model"]:
             raise RoutePausedError("Hermes model changed")
         endpoint = _safe_endpoint(main.base_url)
+        if _requires_explicit_endpoint(services.models, profile_home, target) and not endpoint:
+            raise RoutePausedError("Custom endpoint URL is missing")
         if _endpoint_id(endpoint) != cfg["endpoint_id"]:
             raise RoutePausedError("Endpoint changed")
         sign_in = False
         row = None
-        if target.lower() not in _LOCAL_ALIASES:
-            row = _find_provider(_configured_providers(services.models), target)
+        if not _is_local_custom_alias(services.models, profile_home, target):
+            row = _find_provider(
+                _configured_providers(services.models), target, models=services.models
+            )
             if row is None:
                 raise RoutePausedError("Provider unavailable or missing credentials")
             sign_in = bool(getattr(row, "sign_in", False))
@@ -724,7 +810,9 @@ def _confirmed_route(
                 if not has_cred:
                     raise RoutePausedError("Custom provider credential removed")
         return endpoint, sign_in
-    row = _find_provider(_configured_providers(services.models), target)
+    row = _find_provider(
+        _configured_providers(services.models), target, models=services.models
+    )
     if row is None:
         raise RoutePausedError("Provider unavailable")
     endpoint = _safe_endpoint(row.base_url)
@@ -793,7 +881,7 @@ def status(ctx, args):
                     home, target, endpoint
                 )
                 keyless = cfg.get("auth_expected") is False or not has_cred
-            elif target.lower() in _LOCAL_ALIASES:
+            elif _is_local_custom_alias(ctx.services.models, home, target):
                 local_alias = True
             result += (
                 "\nEndpoint · "
@@ -984,8 +1072,11 @@ def register_wizard(plugin):
                     TASK_NAME,
                     cli,
                 )
-            # Avoid discovery requests at plugin startup. Only the unnamed
-            # custom route needs its endpoint passed explicitly to Hermes.
+            # Avoid discovery requests at plugin startup. Only unnamed custom and
+            # local-server alias routes need their configured endpoint forwarded to Hermes.
+            needs_endpoint = _is_local_custom_alias(
+                ctx.services.models, home, cfg["target"]
+            )
             endpoint = (
                 _confirmed_route(
                     ctx.services,
@@ -994,7 +1085,7 @@ def register_wizard(plugin):
                     check_override=False,
                     check_auth=False,
                 )[0]
-                if cfg["target"].lower() == "custom"
+                if needs_endpoint
                 else None
             )
         except Exception:
@@ -1003,7 +1094,7 @@ def register_wizard(plugin):
             )
             return
         defaults = {"provider": cfg["target"], "model": cfg["model"], "timeout": 45}
-        if cfg["target"].lower() == "custom" and endpoint:
+        if needs_endpoint and endpoint:
             defaults["base_url"] = endpoint
         _set_task_defaults(plugin, defaults)
         consumer = HostCurator(ctx.services, cfg, TASK_NAME)
@@ -1018,11 +1109,8 @@ def register_wizard(plugin):
 
     @plugin.on(turn.end)
     def finished(ctx, event):
-        if (
-            not active
-            or event.platform
-            and event.platform.lower() not in {"cli", "tui", "gui", "desktop"}
-        ):
+        platform = (getattr(event, "platform", None) or "").strip().lower()
+        if not active or platform not in {"cli", "tui", "gui", "desktop"}:
             return
         consumer = active.get(Path(ctx.services.profile_home).resolve())
         if consumer is not None:

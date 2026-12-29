@@ -65,7 +65,7 @@ def validate_settings(config):
         if (
             not isinstance(config.get("target"), str)
             or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,160}", config["target"])
-            or config["target"].lower() in {"auto", "main"}
+            or config["target"].lower() in {"auto", "main", "moa"}
         ):
             raise ValueError("Select a specific Hermes provider")
         if config.get("source") not in ("main", "picker") or not re.fullmatch(
@@ -73,7 +73,7 @@ def validate_settings(config):
         ):
             raise ValueError("Run hermes ellie setup to confirm the model route")
         if (
-            config["target"].lower() == "custom"
+            config["target"].lower() in {"custom", "ollama", "vllm", "local"}
             and config.get("endpoint_id") == _EMPTY_ENDPOINT_ID
         ):
             raise ValueError("Custom endpoint URL is missing")

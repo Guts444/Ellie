@@ -14,15 +14,22 @@ Run the setup checks separately. The first suite covers cancellation, changing s
 
 ```bash
 python -B tests/wizard.py
+python -B tests/desktop_and_providers.py
 python -B tests/hermes_wizard.py in_process
 python -B tests/hermes_wizard.py in_process --alternate
 python -B tests/hermes_wizard.py in_process --lifecycle
+python -B tests/hermes_wizard.py in_process --desktop
+python -B tests/hermes_wizard.py in_process --opencode-go
 python -B tests/hermes_wizard.py host
 python -B tests/hermes_wizard.py host --alternate
 python -B tests/hermes_wizard.py host --lifecycle
+python -B tests/hermes_wizard.py host --desktop
+python -B tests/hermes_wizard.py host --opencode-go
 ```
 
-The Hermes checks run in separate processes with temporary profiles, synthetic credentials and a loopback model. They exercise the SDK command, simulated picker input, plugin reload, a captured turn, the turn-end hook and a SQLite fact read, plus `--lifecycle` checks covering zero-probe status/curation, reload task cleanup, `auxiliary.ellie_curator` routing override pauses (with and without reload), unnamed and named custom credential removal, deliberately keyless custom local servers, memory-provider and model switches without burning queue retry attempts, credential rotation, late-completion discard after mid-flight deselection with clean resumption, and unload during a slow/late model completion. They verify the requested URL, model, `temperature=0`, credential and fact. They do not measure extraction quality or certify every provider. Use the installed Hermes runtime for these checks. A development checkout pointed at a new temporary profile may bootstrap an isolated runtime during plugin discovery, exceeding the plugin worker timeout. Hermes may query model catalogs during interactive provider selection.
+`tests/desktop_and_providers.py` exercises real Hermes 1.1.2 `gateway.session.build_session_key`, `gateway.owner_identity.host_owner_subject`, `agent.agent_init_memory_provider._memory_provider_init_kwargs`, `MemoryManager`, `HostModels`, `auxiliary_client` and lifecycle hooks against isolated temporary profiles and loopback HTTP fixtures. It covers CLI/TUI/GUI/Desktop initialization (including Desktop gateway metadata, `main~` profile namespaces and post-compaction lineage), fail-closed rejection of 24 external/unauthorized contexts (Telegram, Discord, group chats, spoofed `platform="desktop"` keys, detached chats, peer Bot Chats with `user_id="api-peer"`, remote logins, cross-profile keys, subagents, cron jobs and bot turns), actual SQLite creation and persistence, automatic curation and cross-session semantic/keyword recall, corrections and targeted forgetting via `manage.py`, concurrent profile isolation, provider aliases/local servers/`moa` exclusion/switching/credential removal, independent `agent.reasoning_effort: max` vs `auxiliary.ellie_curator.reasoning_effort: low`, and automatic recovery when a provider rejects `reasoning_effort` with HTTP 400.
+
+The `hermes_wizard.py` checks run in separate processes with temporary profiles, synthetic credentials and a loopback model across both `in_process` and `host` plugin isolation (including `--desktop` for Desktop gateway metadata + independent `reasoning_effort: low`, `--lifecycle`, `--alternate`, and `--opencode-go` for `Services.secrets` isolation). They verify the requested URL, model, `temperature=0`, `reasoning_effort`, credential and saved SQLite fact. They use local loopback fixtures rather than live paid cloud APIs, and do not certify every external provider's live extraction quality. Use the installed Hermes runtime for these checks. A development checkout pointed at a new temporary profile may bootstrap an isolated runtime during plugin discovery, exceeding the plugin worker timeout. Hermes may query model catalogs during interactive provider selection.
 
 The integration suite uses fresh temporary Hermes homes and deterministic synthetic data (zero private profiles, credentials, or external network calls). Forty-five tests cover:
 

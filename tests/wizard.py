@@ -542,18 +542,90 @@ class WizardTests(unittest.TestCase):
                 [(0, 0, None)],
             )
 
-        # Non-routing override (timeout only) does not pause curation.
-        self.profile.write_text(
+        # Non-routing overrides (timeout or independent reasoning_effort) do not pause curation.
+        for ok_yaml in (
             "memory:\n  provider: ellie\nauxiliary:\n  ellie_curator:\n    timeout: 60\n",
-            encoding="utf-8",
-        )
-        worker.check_ready()
-        self.assertIsInstance(wizard.status(self.ctx, {}), str)
+            "memory:\n  provider: ellie\nagent:\n  reasoning_effort: max\nauxiliary:\n  ellie_curator:\n    reasoning_effort: low\n",
+        ):
+            self.profile.write_text(ok_yaml, encoding="utf-8")
+            worker.check_ready()
+            self.assertIsInstance(wizard.status(self.ctx, {}), str)
 
         # Removing the override resumes cleanly.
         self.profile.write_text("memory:\n  provider: ellie\n", encoding="utf-8")
         worker.check_ready()
         self.assertIsInstance(wizard.status(self.ctx, {}), str)
+
+    def test_provider_aliases_moa_exclusion_and_local_server_base_url(self):
+        from hermes_sdk import Plugin
+
+        alias_map = {
+            "openai": "openai",
+            "claude": "anthropic",
+            "glm": "zai",
+            "ollama": "custom",
+            "lmstudio": "lmstudio",
+        }
+        self.models.normalize_provider.side_effect = lambda name: alias_map.get(
+            name.strip().lower(), name.strip().lower()
+        )
+
+        # 1. Alias "openai" canonicalizes to "openai-api" and confirms against "openai" main route.
+        self.models.route.return_value = SimpleNamespace(
+            provider="openai", model="gpt-5-mini", base_url="https://api.openai.com/v1"
+        )
+        self.models.providers.return_value = [
+            SimpleNamespace(id="openai-api", label="OpenAI API", base_url="", sign_in=False)
+        ]
+        self.assertIn("Saved", self.run_setup("keyword", "main"))
+        saved = curator.settings(self.directory)
+        self.assertEqual(saved["target"], "openai-api")
+        self.assertIsInstance(wizard.status(self.ctx, {}), str)
+
+        # 2. Virtual "moa" is excluded from "main" mode; picker remains offered.
+        self.models.route.return_value = SimpleNamespace(
+            provider="moa", model="moa-default", base_url=""
+        )
+        seen_modes = []
+
+        def pick_off(title, choices, **kw):
+            if title.startswith("Which model"):
+                seen_modes.extend(c.value for c in choices)
+                return "off"
+            return "keyword"
+
+        self.ctx.ui.choose.side_effect = pick_off
+        wizard.setup(self.ctx, {})
+        self.assertNotIn("main", seen_modes)
+        self.assertIn("picker", seen_modes)
+
+        # 3. Local server alias (ollama / custom-URL lmstudio) forwards base_url in activate().
+        for prov, url in (
+            ("ollama", "http://127.0.0.1:11434/v1"),
+            ("lmstudio", "http://127.0.0.1:5678/v1"),
+        ):
+            self.models.route.return_value = SimpleNamespace(
+                provider=prov, model="local-model", base_url=url
+            )
+            self.models.providers.return_value = []
+            self.assertIn("Saved", self.run_setup("keyword", "main"))
+            plug = Plugin()
+            wizard.register_wizard(plug)
+            cleanups = []
+            plug.initializer(
+                SimpleNamespace(services=self.ctx.services, on_cleanup=cleanups.append)
+            )
+            try:
+                task = next(
+                    item
+                    for item in plug.extensions
+                    if getattr(item, "name", None) == wizard.TASK_NAME
+                )
+                self.assertEqual(task.defaults.get("provider"), prov)
+                self.assertEqual(task.defaults.get("base_url"), url)
+            finally:
+                for cb in cleanups:
+                    cb()
 
     def test_custom_credential_removal_rotation_and_keyless_local_server(self):
         # 1. Unnamed custom with model.api_key: rotation passes, removal pauses, restore resumes.
